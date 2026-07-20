@@ -702,6 +702,16 @@ export async function proxyTs(url: string, headers: any, req, res: http.ServerRe
                 });
             });
 
+            proxy.on("error", (err) => {
+                console.error("ts-proxy upstream error:", err.message);
+                if (!res.headersSent) {
+                    res.writeHead(502);
+                    res.end("Bad gateway: " + err.message);
+                } else if (!res.writableEnded) {
+                    res.end();
+                }
+            });
+            
             req.pipe(proxy, {
                 end: true,
             });
@@ -718,6 +728,17 @@ export async function proxyTs(url: string, headers: any, req, res: http.ServerRe
                     end: true,
                 });
             });
+
+            proxy.on("error", (err) => {
+                console.error("ts-proxy upstream error:", err.message);
+                if (!res.headersSent) {
+                    res.writeHead(502);
+                    res.end("Bad gateway: " + err.message);
+                } else if (!res.writableEnded) {
+                    res.end();
+                }
+            });
+            
             req.pipe(proxy, {
                 end: true,
             });
