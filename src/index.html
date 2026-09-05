@@ -1,77 +1,987 @@
 <!DOCTYPE HTML>
-<html>
+<html lang="en">
 
 <head>
-    <title>M3U8 Proxy Tester</title>
+    <title>M3U8 / MPD Proxy Tester</title>
     <meta charset="utf-8">
-    <meta name="title" content="M3U8 Proxy" />
-    <meta name="description" content="Playground for testing m3u8 proxy." />
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="title" content="M3U8 / MPD Proxy" />
+    <meta name="description" content="Playground for testing m3u8 and mpd proxy." />
 
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://jef-m3u8-proxy.vercel.app" />
-    <meta property="og:title" content="M3U8 Proxy" />
-    <meta property="og:description" content="Playground for testing m3u8 proxy." />
+    <meta property="og:title" content="M3U8 / MPD Proxy" />
+    <meta property="og:description" content="Playground for testing m3u8 and mpd proxy." />
     <meta property="og:image" content="" />
 
     <meta property="twitter:card" content="summary_large_image" />
     <meta property="twitter:url" content="https://jef-m3u8-proxy.vercel.app" />
-    <meta property="twitter:title" content="M3U8 Proxy" />
-    <meta property="twitter:description" content="Playground for testing m3u8 proxy." />
+    <meta property="twitter:title" content="M3U8 / MPD Proxy" />
+    <meta property="twitter:description" content="Playground for testing m3u8 and mpd proxy." />
     <meta property="twitter:image" content="" />
 
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" integrity="sha384-QWTKZyjpPEjISv5WaRU9OFeRpok6YctnYmDr5pNlyT2bRjXh0JMhjY6hW+ALEwIH" crossorigin="anonymous">
-    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js" integrity="sha384-YvpcrYf0tY3lHB60NNkmXc5s9fDVZLESaAA55NDzOxhy9GkcIdslK1eN7N6jIeHz" crossorigin="anonymous"></script>
-
     <style>
-        .player {
-            border: 1px solid whitesmoke;
+        :root {
+            --bg: #0a0e17;
+            --field: #0c1322;
+            --panel: rgba(255, 255, 255, 0.045);
+            --border: rgba(255, 255, 255, 0.09);
+            --border-strong: rgba(255, 255, 255, 0.16);
+            --text: #e8ecf4;
+            --muted: #8b94a7;
+            --accent: #6d5efc;
+            --accent-2: #a78bfa;
+            --accent-soft: rgba(109, 94, 252, 0.22);
+            --live: #7dd3fc;
+            --danger: #f87171;
+            --radius: 16px;
         }
+
+        * { box-sizing: border-box; }
+
+        html, body { margin: 0; padding: 0; }
+
+        body {
+            font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+            color: var(--text);
+            background:
+                radial-gradient(1100px 700px at 85% -10%, rgba(88, 68, 216, 0.16) 0%, transparent 60%),
+                radial-gradient(900px 600px at -10% 15%, rgba(34, 100, 170, 0.12) 0%, transparent 55%),
+                var(--bg);
+            min-height: 100vh;
+            -webkit-font-smoothing: antialiased;
+        }
+
+        .mono, textarea, #proxied {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+        }
+
+        /* ---------- top bar ---------- */
+
+        .topbar {
+            position: sticky;
+            top: 0;
+            z-index: 10;
+            backdrop-filter: blur(12px);
+            -webkit-backdrop-filter: blur(12px);
+            background: rgba(10, 14, 23, 0.75);
+            border-bottom: 1px solid var(--border);
+        }
+
+        .topbar-inner {
+            max-width: 1280px;
+            margin: 0 auto;
+            padding: 14px 20px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 16px;
+            flex-wrap: wrap;
+        }
+
+        .brand { display: flex; align-items: center; gap: 12px; }
+
+        .brand-mark {
+            width: 38px;
+            height: 38px;
+            border-radius: 11px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: linear-gradient(135deg, var(--accent), #9333ea);
+            box-shadow: 0 6px 18px rgba(109, 94, 252, 0.35);
+            flex-shrink: 0;
+        }
+
+        .brand h1 { margin: 0; font-size: 16px; font-weight: 700; letter-spacing: 0.01em; }
+        .brand p { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
+
+        .endpoints { display: flex; gap: 8px; flex-wrap: wrap; }
+
+        .endpoints code {
+            font-size: 11.5px;
+            color: var(--accent-2);
+            background: var(--accent-soft);
+            border: 1px solid rgba(167, 139, 250, 0.25);
+            border-radius: 999px;
+            padding: 4px 11px;
+            white-space: nowrap;
+        }
+
+        /* ---------- layout ---------- */
+
+        .layout {
+            max-width: 1280px;
+            margin: 24px auto 44px;
+            padding: 0 20px;
+            display: grid;
+            grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr);
+            grid-template-rows: auto auto;
+            gap: 18px;
+        }
+
+        .panel {
+            background: var(--panel);
+            border: 1px solid var(--border);
+            border-radius: var(--radius);
+            box-shadow: 0 14px 40px rgba(0, 0, 0, 0.35);
+            backdrop-filter: blur(8px);
+            -webkit-backdrop-filter: blur(8px);
+            padding: 20px;
+        }
+
+        h2 {
+            display: flex;
+            align-items: center;
+            gap: 9px;
+            margin: 0 0 16px;
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 0.12em;
+            text-transform: uppercase;
+            color: var(--muted);
+        }
+
+        h2::before {
+            content: "";
+            width: 3px;
+            height: 14px;
+            border-radius: 2px;
+            background: linear-gradient(180deg, var(--accent), #9333ea);
+        }
+
+        .chip {
+            font-size: 10px;
+            font-weight: 600;
+            letter-spacing: 0.04em;
+            color: var(--muted);
+            border: 1px solid var(--border);
+            border-radius: 999px;
+            padding: 3px 9px;
+            text-transform: none;
+        }
+
+        /* ---------- player ---------- */
+
+        .player-panel {
+            grid-row: 1 / span 2;
+            padding: 0;
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+            min-height: 460px;
+        }
+
+        .video-wrap {
+            position: relative;
+            flex: 1;
+            min-height: 260px;
+            background: #000;
+        }
+
         video {
+            position: absolute;
+            inset: 0;
             width: 100%;
             height: 100%;
+            object-fit: contain;
+            display: block;
+        }
+
+        .player-placeholder {
+            position: absolute;
+            inset: 0;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 12px;
+            text-align: center;
+            color: var(--muted);
+            pointer-events: none;
+            padding: 24px;
+        }
+
+        .player-placeholder .glyph {
+            width: 64px;
+            height: 64px;
+            border-radius: 50%;
+            border: 1px solid var(--border-strong);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: rgba(255, 255, 255, 0.03);
+        }
+
+        .player-placeholder strong { color: var(--text); font-weight: 600; font-size: 15px; }
+        .player-placeholder span { font-size: 12.5px; }
+
+        .player-bar {
+            display: flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 10px 18px;
+            padding: 12px 16px;
+            background: rgba(4, 7, 14, 0.72);
+            border-top: 1px solid var(--border);
+            border-radius: 0 0 var(--radius) var(--radius);
+        }
+
+        .control { display: flex; align-items: center; gap: 8px; }
+
+        .control > label {
+            font-size: 10.5px;
+            font-weight: 700;
+            letter-spacing: 0.1em;
+            text-transform: uppercase;
+            color: var(--muted);
+            margin: 0;
+        }
+
+        #current-quality {
+            font-size: 12px;
+            color: var(--live);
+            font-variant-numeric: tabular-nums;
+            margin-left: auto;
+        }
+
+        select {
+            appearance: none;
+            -webkit-appearance: none;
+            background-color: var(--field);
+            background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%238b94a7' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+            background-repeat: no-repeat;
+            background-position: right 10px center;
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            color: var(--text);
+            font: inherit;
+            font-size: 13px;
+            padding: 7px 30px 7px 11px;
+            min-width: 130px;
+            cursor: pointer;
+            transition: border-color 0.15s ease, box-shadow 0.15s ease;
+        }
+
+        select:hover:not(:disabled) { border-color: var(--border-strong); }
+
+        select:focus-visible {
+            outline: none;
+            border-color: var(--accent);
+            box-shadow: 0 0 0 3px var(--accent-soft);
+        }
+
+        select:disabled { opacity: 0.45; cursor: not-allowed; }
+
+        /* ---------- forms ---------- */
+
+        label.field-label {
+            display: block;
+            font-size: 10.5px;
+            font-weight: 700;
+            letter-spacing: 0.1em;
+            text-transform: uppercase;
+            color: var(--muted);
+            margin: 16px 0 7px;
+        }
+
+        input[type="text"], textarea {
+            width: 100%;
+            background: var(--field);
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            color: var(--text);
+            font-size: 13.5px;
+            padding: 10px 12px;
+            transition: border-color 0.15s ease, box-shadow 0.15s ease;
+        }
+
+        textarea { font-size: 12.5px; line-height: 1.55; }
+
+        input[type="text"]::placeholder, textarea::placeholder, .header-key::placeholder, .header-value::placeholder {
+            color: rgba(139, 148, 167, 0.55);
+        }
+
+        input[type="text"]:focus-visible, textarea:focus-visible, .header-key:focus-visible, .header-value:focus-visible {
+            outline: none;
+            border-color: var(--accent);
+            box-shadow: 0 0 0 3px var(--accent-soft);
+        }
+
+        #proxied { font-size: 12px; color: var(--live); }
+
+        .hint { font-size: 12px; color: var(--muted); margin: 8px 0 0; }
+
+        /* segmented control */
+
+        .seg { display: flex; gap: 6px; background: var(--field); border: 1px solid var(--border); border-radius: 12px; padding: 5px; }
+
+        .seg input { position: absolute; opacity: 0; pointer-events: none; }
+
+        .seg label {
+            flex: 1;
+            text-align: center;
+            font-size: 13px;
+            font-weight: 600;
+            color: var(--muted);
+            border-radius: 8px;
+            padding: 8px 10px;
+            cursor: pointer;
+            transition: background 0.15s ease, color 0.15s ease;
+            margin: 0;
+        }
+
+        .seg label:hover { color: var(--text); }
+
+        .seg input:checked + label {
+            background: linear-gradient(135deg, var(--accent), #9333ea);
+            color: #fff;
+            box-shadow: 0 4px 14px rgba(109, 94, 252, 0.35);
+        }
+
+        .seg input:focus-visible + label {
+            outline: 2px solid var(--accent-2);
+            outline-offset: 2px;
+        }
+
+        /* buttons */
+
+        button { font: inherit; }
+
+        .btn-primary {
+            width: 100%;
+            margin-top: 18px;
+            border: none;
+            border-radius: 12px;
+            padding: 12px 16px;
+            font-size: 14px;
+            font-weight: 700;
+            letter-spacing: 0.01em;
+            color: #fff;
+            background: linear-gradient(135deg, var(--accent), #9333ea);
+            box-shadow: 0 8px 22px rgba(109, 94, 252, 0.35);
+            cursor: pointer;
+            transition: transform 0.12s ease, box-shadow 0.12s ease, filter 0.12s ease;
+        }
+
+        .btn-primary:hover { transform: translateY(-1px); filter: brightness(1.07); }
+        .btn-primary:active { transform: translateY(0); box-shadow: 0 4px 12px rgba(109, 94, 252, 0.3); }
+        .btn-primary:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 3px; }
+
+        .copy-row { display: flex; gap: 8px; }
+
+        .copy-row input { flex: 1; min-width: 0; }
+
+        .btn-copy {
+            flex-shrink: 0;
+            border: 1px solid var(--border-strong);
+            border-radius: 10px;
+            background: rgba(255, 255, 255, 0.04);
+            color: var(--text);
+            font-size: 13px;
+            font-weight: 600;
+            padding: 0 16px;
+            cursor: pointer;
+            transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+        }
+
+        .btn-copy:hover { border-color: var(--accent); color: var(--accent-2); }
+        .btn-copy:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+        .btn-copy.copied { border-color: #34d399; color: #34d399; }
+
+        .btn-ghost {
+            border: 1px dashed var(--border-strong);
+            border-radius: 10px;
+            background: transparent;
+            color: var(--muted);
+            font-size: 12.5px;
+            font-weight: 600;
+            padding: 8px 14px;
+            cursor: pointer;
+            transition: color 0.15s ease, border-color 0.15s ease;
+        }
+
+        .btn-ghost:hover { color: var(--accent-2); border-color: var(--accent); }
+        .btn-ghost:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+
+        /* ---------- headers editor ---------- */
+
+        textarea#headers { resize: vertical; min-height: 4.5rem; }
+
+        .divider {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            margin: 18px 0 12px;
+            color: var(--muted);
+            font-size: 10px;
+            font-weight: 700;
+            letter-spacing: 0.12em;
+            text-transform: uppercase;
+        }
+
+        .divider::before, .divider::after { content: ""; height: 1px; flex: 1; background: var(--border); }
+
+        .header-row { display: flex; gap: 8px; margin-bottom: 8px; }
+
+        .header-key, .header-value {
+            background: var(--field);
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            color: var(--text);
+            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+            font-size: 12.5px;
+            padding: 9px 11px;
+            transition: border-color 0.15s ease, box-shadow 0.15s ease;
+        }
+
+        .header-key { flex: 0 0 35%; }
+        .header-value { flex: 1; min-width: 0; }
+
+        .btn-remove {
+            flex-shrink: 0;
+            width: 40px;
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            background: transparent;
+            color: var(--muted);
+            font-size: 15px;
+            line-height: 1;
+            cursor: pointer;
+            transition: color 0.15s ease, border-color 0.15s ease;
+        }
+
+        .btn-remove:hover { color: var(--danger); border-color: rgba(248, 113, 113, 0.55); }
+        .btn-remove:focus-visible { outline: none; border-color: var(--danger); box-shadow: 0 0 0 3px rgba(248, 113, 113, 0.18); }
+
+        /* ---------- footer ---------- */
+
+        footer {
+            max-width: 1280px;
+            margin: 0 auto 30px;
+            padding: 0 20px;
+            text-align: center;
+            font-size: 12px;
+            color: var(--muted);
+        }
+
+        footer code { color: var(--accent-2); font-size: 11.5px; }
+
+        /* ---------- responsive ---------- */
+
+        @media (max-width: 1020px) {
+            .layout { grid-template-columns: 1fr; }
+            .player-panel { grid-row: auto; min-height: 0; }
+            .video-wrap { aspect-ratio: 16 / 9; min-height: 220px; flex: none; }
+        }
+
+        @media (prefers-reduced-motion: reduce) {
+            * { transition: none !important; }
         }
     </style>
 </head>
 
-<body class="bg-dark text-light">
-    <nav class="navbar fixed-top bg-primary">
-        <div class="container-fluid">
-          <a class="navbar-brand text-light" href="#">M3U8 Proxy Tester</a>
-        </div>
-    </nav>
-    <div class="container-md" style="margin-top: 100px;">
-        <p style="text-transform: uppercase; font-weight: bolder;">Basically put in an m3u8 for the url, and put stringified headers into the headers section.</p>
-        <div class="row">
-            <div class="col-sm-12 col-md-6">
-                <form class="form" onsubmit="handleSubmit(event, this)">
-                    <div class="form-group mb-3">
-                        <label for="url">URL</label>
-                        <input type="text" id="url" class="form-control" value="https://x.pollllop.com/_v11/838779b576e7df102cbe23f4aa63ca2a75146fa8ec7d1a021f00d79c4dba5b28a26dba87c383bbdf0d4a91d5aa63702484310ddd91774d12f7d655a2ce5a68057bccd6dd4d7d06000766db01473aff0569fca430ba13d01e0210c2e72ba9b6bd4a5df10564a15beaab3b55a45790e26838aa926f084f85a25d6ab80b8faaaf047862709ea9ed192181c2b1102cb120c7/playlist.m3u8" />
-                    </div>
-                    <div class="form-group mb-3">
-                        <label for="headers">Headers</label>
-                        <textarea id="headers" class="form-control" style="resize: none;">{"referer": "https://flixhq.to/"}</textarea>
-                    </div>
-                    <div class="btn-group mb-3">
-                        <button type="submit" class="btn btn-primary btn-md">Test</button>
-                    </div>
-                </form>
-            </div>
-            <div class="col-sm-12 col-md-6">
-                <div class="player">
-                    <video id="hls" controls></video>
+<body>
+    <header class="topbar">
+        <div class="topbar-inner">
+            <div class="brand">
+                <div class="brand-mark" aria-hidden="true">
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                        <path d="M4.5 2.8v10.4c0 .8.9 1.3 1.6.9l8.2-5.2c.6-.4.6-1.4 0-1.8L6.1 1.9c-.7-.4-1.6.1-1.6.9z" fill="#fff"/>
+                    </svg>
+                </div>
+                <div>
+                    <h1>Stream Proxy Tester</h1>
+                    <p>Play HLS &amp; DASH streams through your local proxy</p>
                 </div>
             </div>
+            <div class="endpoints">
+                <code>/m3u8-proxy</code>
+                <code>/mpd-proxy</code>
+            </div>
         </div>
+    </header>
+
+    <div class="layout">
+        <section class="panel player-panel" aria-label="Player">
+            <div class="video-wrap">
+                <video id="video-player" controls playsinline></video>
+                <div class="player-placeholder" id="player-placeholder">
+                    <div class="glyph" aria-hidden="true">
+                        <svg width="22" height="22" viewBox="0 0 16 16" fill="none">
+                            <path d="M4.5 2.8v10.4c0 .8.9 1.3 1.6.9l8.2-5.2c.6-.4.6-1.4 0-1.8L6.1 1.9c-.7-.4-1.6.1-1.6.9z" fill="#8b94a7"/>
+                        </svg>
+                    </div>
+                    <strong>Load a stream to start playing</strong>
+                    <span>Enter a source URL on the right and press <em>Test stream</em></span>
+                </div>
+            </div>
+            <div class="player-bar">
+                <div class="control">
+                    <label for="quality">Quality</label>
+                    <select id="quality" disabled>
+                        <option value="-1">Auto</option>
+                    </select>
+                </div>
+                <div class="control">
+                    <label for="audio-track">Audio</label>
+                    <select id="audio-track" disabled>
+                        <option value="-1">Default</option>
+                    </select>
+                </div>
+                <span id="current-quality"></span>
+            </div>
+        </section>
+
+        <section class="panel" aria-label="Stream">
+            <form onsubmit="handleSubmit(event, this)">
+                <h2>Stream</h2>
+                <div class="seg" role="radiogroup" aria-label="Stream type" id="format">
+                    <input type="radio" name="format" id="format-m3u8" value="m3u8" checked onchange="onFormatChange()">
+                    <label for="format-m3u8">HLS &middot; .m3u8</label>
+                    <input type="radio" name="format" id="format-mpd" value="mpd" onchange="onFormatChange()">
+                    <label for="format-mpd">DASH &middot; .mpd</label>
+                </div>
+
+                <label class="field-label" for="url">Source URL</label>
+                <input type="text" id="url" value="https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8" />
+                <p class="hint">The stream type is auto-detected when the URL ends in <code>.m3u8</code> or <code>.mpd</code>.</p>
+
+                <button type="submit" class="btn-primary">Test stream</button>
+
+                <label class="field-label" for="proxied">Proxied URL &mdash; use this in your player / addon</label>
+                <div class="copy-row">
+                    <input type="text" id="proxied" readonly>
+                    <button class="btn-copy" type="button" id="copy-btn" onclick="copyProxied()">Copy</button>
+                </div>
+            </form>
+        </section>
+
+        <section class="panel" aria-label="Headers">
+            <h2>Headers <span class="chip">sent to the origin</span></h2>
+
+            <label class="field-label" for="headers">JSON</label>
+            <textarea id="headers" rows="4" style="resize: vertical; min-height: 4.5rem;">{"referer": "https://akamai.com/"}</textarea>
+
+            <div class="divider">or edit as key / value</div>
+            <div id="header-rows"></div>
+            <button type="button" class="btn-ghost" onclick="addHeaderRow('', '', true)">+ Add header</button>
+            <p class="hint">Both views stay in sync &mdash; edit whichever you prefer.</p>
+        </section>
     </div>
 
-    <!-- JS Scipts -->
+    <footer>
+        Headers are forwarded to the origin &middot; streams are proxied through <code>/m3u8-proxy</code> and <code>/mpd-proxy</code> &middot; Quality &amp; Audio selectors follow what the manifest offers
+    </footer>
+
+    <!-- JS Scripts -->
     <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
+    <script src="https://cdn.dashjs.org/latest/dash.all.min.js"></script>
     <script>
+        const DEFAULT_M3U8_URL = "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8";
+        const DEFAULT_MPD_URL = "https://dash.akamaized.net/akamai/bbb_30fps/bbb_30fps.mpd";
+
+        let hls = null;
+        let dashPlayer = null;
+
+        /* ---------- Headers: JSON textarea <-> key/value editor (kept in sync) ---------- */
+
+        let syncingHeaders = false;
+        let jsonToRowsTimer = null;
+
+        function readHeaderRows() {
+            const headers = {};
+            document.querySelectorAll("#header-rows .header-row").forEach((row) => {
+                const key = row.querySelector(".header-key").value.trim();
+                const value = row.querySelector(".header-value").value;
+                if (key) {
+                    headers[key] = value;
+                }
+            });
+            return headers;
+        }
+
+        function addHeaderRow(key = "", value = "", focus = false) {
+            const row = document.createElement("div");
+            row.className = "header-row";
+
+            const keyInput = document.createElement("input");
+            keyInput.type = "text";
+            keyInput.placeholder = "key (e.g. referer)";
+            keyInput.className = "header-key";
+            keyInput.value = key;
+
+            const valueInput = document.createElement("input");
+            valueInput.type = "text";
+            valueInput.placeholder = "value";
+            valueInput.className = "header-value";
+            valueInput.value = value;
+
+            const removeButton = document.createElement("button");
+            removeButton.type = "button";
+            removeButton.className = "btn-remove";
+            removeButton.title = "Remove this header";
+            removeButton.textContent = "\u00d7";
+            removeButton.addEventListener("click", () => {
+                row.remove();
+                syncRowsToJson();
+            });
+
+            keyInput.addEventListener("input", syncRowsToJson);
+            valueInput.addEventListener("input", syncRowsToJson);
+
+            row.append(keyInput, valueInput, removeButton);
+            document.getElementById("header-rows").appendChild(row);
+            if (focus) {
+                keyInput.focus();
+            }
+        }
+
+        function syncRowsToJson() {
+            if (syncingHeaders) {
+                return;
+            }
+            syncingHeaders = true;
+            document.getElementById("headers").value = JSON.stringify(readHeaderRows());
+            syncingHeaders = false;
+        }
+
+        function syncJsonToRows() {
+            if (syncingHeaders) {
+                return;
+            }
+            let parsed;
+            try {
+                parsed = JSON.parse(document.getElementById("headers").value);
+            } catch (e) {
+                return; // halfway-typed JSON: leave the rows alone
+            }
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+                return;
+            }
+            syncingHeaders = true;
+            const container = document.getElementById("header-rows");
+            container.innerHTML = "";
+            const entries = Object.entries(parsed);
+            if (entries.length === 0) {
+                addHeaderRow();
+            } else {
+                entries.forEach(([key, value]) => addHeaderRow(key, typeof value === "string" ? value : JSON.stringify(value)));
+            }
+            syncingHeaders = false;
+        }
+
+        document.getElementById("headers").addEventListener("input", () => {
+            clearTimeout(jsonToRowsTimer);
+            jsonToRowsTimer = setTimeout(syncJsonToRows, 400);
+        });
+
+        // Show the default headers as editable rows right away.
+        syncJsonToRows();
+
+        function selectedFormat() {
+            const checked = document.querySelector('input[name="format"]:checked');
+            return checked ? checked.value : "m3u8";
+        }
+
+        function setFormat(format) {
+            document.getElementById(format === "mpd" ? "format-mpd" : "format-m3u8").checked = true;
+        }
+
+        function onFormatChange() {
+            // Only swap the URL field if the user hasn't typed their own URL yet.
+            const urlInput = document.getElementById("url");
+            const format = selectedFormat();
+            if (format === "mpd" && urlInput.value.trim() === DEFAULT_M3U8_URL) {
+                urlInput.value = DEFAULT_MPD_URL;
+            } else if (format === "m3u8" && urlInput.value.trim() === DEFAULT_MPD_URL) {
+                urlInput.value = DEFAULT_M3U8_URL;
+            }
+        }
+
+        function destroyPlayers() {
+            if (hls) {
+                hls.destroy();
+                hls = null;
+            }
+            if (dashPlayer) {
+                try {
+                    dashPlayer.reset();
+                } catch (e) {}
+                dashPlayer = null;
+            }
+            const video = document.getElementById("video-player");
+            video.pause();
+            video.removeAttribute("src");
+            video.load();
+            resetQualitySelector();
+            resetAudioSelector();
+        }
+
+        /* ---------- Quality selector (hls.js levels / dash.js representations) ---------- */
+
+        let qualityController = null;
+
+        function qualityLabel(height, bitrate) {
+            const kbps = Math.round((bitrate || 0) / 1000);
+            return height ? `${height}p \u00b7 ${kbps} kbps` : `${kbps} kbps`;
+        }
+
+        function resetQualitySelector() {
+            const select = document.getElementById("quality");
+            select.innerHTML = "";
+            const auto = document.createElement("option");
+            auto.value = "-1";
+            auto.textContent = "Auto";
+            select.appendChild(auto);
+            select.value = "-1";
+            select.disabled = true;
+            document.getElementById("current-quality").textContent = "";
+            qualityController = null;
+        }
+
+        /**
+         * qualities: [{ index, label, bitrate }] - index is the string the controller understands.
+         * controller: { set(value) } - applies the selection ("-1" = adaptive/auto).
+         */
+        function buildQualitySelector(qualities, controller) {
+            const select = document.getElementById("quality");
+            select.innerHTML = "";
+            const auto = document.createElement("option");
+            auto.value = "-1";
+            auto.textContent = "Auto";
+            select.appendChild(auto);
+            qualities
+                .slice()
+                .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))
+                .forEach((q) => {
+                    const option = document.createElement("option");
+                    option.value = String(q.index);
+                    option.textContent = q.label;
+                    select.appendChild(option);
+                });
+            select.value = "-1";
+            select.disabled = qualities.length < 2;
+            qualityController = controller;
+        }
+
+        function setCurrentQualityLabel(label) {
+            document.getElementById("current-quality").textContent = label ? `playing: ${label}` : "";
+        }
+
+        document.getElementById("quality").addEventListener("change", () => {
+            if (qualityController) {
+                qualityController.set(document.getElementById("quality").value);
+            }
+        });
+
+        /* dash.js quality helpers that work on both v5 and v4 players */
+
+        function dashRepresentationBitrate(rep) {
+            return rep.bandwidth ?? rep.bitrate ?? (rep.bitrateInKbit ? rep.bitrateInKbit * 1000 : 0);
+        }
+
+        function getDashQualities(player, type) {
+            try {
+                // dash.js v5+
+                if (typeof player.getRepresentationsByType === "function") {
+                    const list = player.getRepresentationsByType(type) || [];
+                    return list.map((r) => ({ index: String(r.id), label: qualityLabel(r.height, dashRepresentationBitrate(r)), bitrate: dashRepresentationBitrate(r) }));
+                }
+                // dash.js v4
+                if (typeof player.getBitrateInfoListFor === "function") {
+                    const list = player.getBitrateInfoListFor(type) || [];
+                    return list.map((b) => ({ index: String(b.qualityIndex), label: qualityLabel(b.height, b.bitrate), bitrate: b.bitrate }));
+                }
+            } catch (e) {
+                console.error("Failed to list dash qualities:", e);
+            }
+            return [];
+        }
+
+        function setDashQuality(player, type, value) {
+            if (value === "-1") {
+                player.updateSettings({ streaming: { abr: { autoSwitchBitrate: { [type]: true } } } });
+                return;
+            }
+            player.updateSettings({ streaming: { abr: { autoSwitchBitrate: { [type]: false } } } });
+            if (typeof player.setRepresentationForTypeById === "function") {
+                // dash.js v5+
+                player.setRepresentationForTypeById(type, value);
+            } else {
+                // dash.js v4
+                player.setQualityFor(type, parseInt(value, 10));
+            }
+        }
+
+        function currentDashQualityLabel(player, mediaType, eventPayload) {
+            try {
+                let rep = eventPayload && eventPayload.newRepresentation ? eventPayload.newRepresentation : null;
+                if (!rep && typeof player.getCurrentRepresentationForType === "function") {
+                    rep = player.getCurrentRepresentationForType(mediaType);
+                }
+                if (!rep && typeof player.getBitrateInfoListFor === "function" && typeof player.getQualityFor === "function") {
+                    rep = (player.getBitrateInfoListFor(mediaType) || [])[player.getQualityFor(mediaType)];
+                }
+                return rep ? qualityLabel(rep.height, dashRepresentationBitrate(rep)) : "";
+            } catch (e) {
+                return "";
+            }
+        }
+
+        /* ---------- Audio track selector (hls.js audioTracks / dash.js MediaInfo) ---------- */
+
+        let audioController = null;
+
+        function resetAudioSelector() {
+            const select = document.getElementById("audio-track");
+            select.innerHTML = "";
+            const option = document.createElement("option");
+            option.value = "-1";
+            option.textContent = "Default";
+            select.appendChild(option);
+            select.value = "-1";
+            select.disabled = true;
+            audioController = null;
+        }
+
+        /**
+         * tracks: [{ index, label }] in stream order (no sorting - language order matters,
+         * and there is no "Auto": the track you pick is the track you get).
+         * controller: { set(value) }.
+         * currentValue: the track that is already playing (preselected).
+         */
+        function buildAudioSelector(tracks, controller, currentValue) {
+            const select = document.getElementById("audio-track");
+            if (!tracks || tracks.length === 0) {
+                // Muxed audio (no alternate tracks): keep the neutral Default state.
+                resetAudioSelector();
+                return;
+            }
+            select.innerHTML = "";
+            tracks.forEach((t) => {
+                const option = document.createElement("option");
+                option.value = String(t.index);
+                option.textContent = t.label;
+                select.appendChild(option);
+            });
+            if (currentValue != null && [...select.options].some((o) => o.value === String(currentValue))) {
+                select.value = String(currentValue);
+            } else if (select.options.length > 0) {
+                select.selectedIndex = 0;
+            }
+            select.disabled = tracks.length < 2;
+            audioController = controller;
+        }
+
+        function syncAudioSelection(value) {
+            const select = document.getElementById("audio-track");
+            if (value != null && [...select.options].some((o) => o.value === String(value))) {
+                select.value = String(value);
+            }
+        }
+
+        document.getElementById("audio-track").addEventListener("change", () => {
+            if (audioController) {
+                audioController.set(document.getElementById("audio-track").value);
+            }
+        });
+
+        const LANGUAGE_NAMES = {
+            ar: "Arabic", bn: "Bengali", ca: "Catalan", cs: "Czech", da: "Danish", de: "German",
+            el: "Greek", en: "English", es: "Spanish", eu: "Basque", fa: "Persian", fi: "Finnish",
+            fr: "French", gl: "Galician", he: "Hebrew", hi: "Hindi", hu: "Hungarian", id: "Indonesian",
+            it: "Italian", ja: "Japanese", ko: "Korean", ml: "Malayalam", ms: "Malay", nb: "Norwegian",
+            nl: "Dutch", no: "Norwegian", pl: "Polish", pt: "Portuguese", ro: "Romanian", ru: "Russian",
+            sv: "Swedish", ta: "Tamil", te: "Telugu", th: "Thai", tr: "Turkish", uk: "Ukrainian",
+            ur: "Urdu", vi: "Vietnamese", zh: "Chinese"
+        };
+
+        function langName(code) {
+            if (typeof code !== "string") {
+                return "";
+            }
+            const lower = code.toLowerCase();
+            if (!lower || lower === "und") {
+                return "";
+            }
+            if (LANGUAGE_NAMES[lower]) {
+                return LANGUAGE_NAMES[lower];
+            }
+            const base = lower.split("-")[0];
+            if (LANGUAGE_NAMES[base]) {
+                const region = code.split("-").slice(1).join("-");
+                return region ? LANGUAGE_NAMES[base] + " (" + region.toUpperCase() + ")" : LANGUAGE_NAMES[base];
+            }
+            return code;
+        }
+
+        function dashAudioTrackLabel(track, position) {
+            let name = "";
+            if (Array.isArray(track.labels)) {
+                const labelled = track.labels.find((l) => l && l.text);
+                if (labelled) {
+                    name = labelled.text;
+                }
+            }
+            if (!name) {
+                name = langName(track.lang);
+            }
+            if (!name) {
+                name = "Track " + ((position != null ? position : track.index || 0) + 1);
+            }
+            const roles = (Array.isArray(track.roles) ? track.roles : []).filter((r) => r && r !== "main");
+            return roles.length ? name + " (" + roles.join(", ") + ")" : name;
+        }
+
+        function hlsAudioTrackLabel(track) {
+            const lang = langName(track && track.lang);
+            const name = (track && track.name) || "";
+            if (lang && name) {
+                const langLower = lang.toLowerCase();
+                const nameLower = name.toLowerCase();
+                // Skip redundant combos like "English (US) · English".
+                if (nameLower === langLower || langLower.includes(nameLower)) {
+                    return lang;
+                }
+                if (nameLower.includes(langLower)) {
+                    return name;
+                }
+                return lang + " \u00b7 " + name;
+            }
+            return lang || name || "Track " + (((track && track.id) || 0) + 1);
+        }
+
+        /* audio track list builders (dash.js v5/v4 and hls.js) */
+
+        function getDashAudioTracks(player) {
+            try {
+                const tracks = typeof player.getTracksFor === "function" ? player.getTracksFor("audio") || [] : [];
+                const current = typeof player.getCurrentTrackFor === "function" ? player.getCurrentTrackFor("audio") : null;
+                return {
+                    tracks: tracks.map((t, i) => ({ index: t.index, label: dashAudioTrackLabel(t, i), track: t })),
+                    currentIndex: current ? current.index : null,
+                };
+            } catch (e) {
+                console.error("Failed to list audio tracks:", e);
+                return { tracks: [], currentIndex: null };
+            }
+        }
+
+        function getHlsAudioTracks(player) {
+            const list = player.audioTracks || [];
+            return {
+                tracks: list.map((t) => ({ index: t.id, label: hlsAudioTrackLabel(t) })),
+                currentIndex: typeof player.audioTrack === "number" ? player.audioTrack : null,
+            };
+        }
+
+        /* ---------- submit ---------- */
+
         function handleSubmit(evt, form) {
             evt.preventDefault();
-            const url = document.getElementById('url').value;
-            let headers = document.getElementById('headers').value;
+            const url = document.getElementById("url").value.trim();
+            let headers = document.getElementById("headers").value;
 
             try {
                 headers = JSON.parse(headers);
@@ -80,17 +990,182 @@
                 alert("Invalid headers. Set headers to {}. ");
             }
 
+            // Auto-detect the stream type from the URL, falling back to the radio buttons.
+            let format = selectedFormat();
+            if (/\.m3u8(\?|#|$)/i.test(url)) {
+                format = "m3u8";
+                setFormat("m3u8");
+            } else if (/\.mpd(\?|#|$)/i.test(url)) {
+                format = "mpd";
+                setFormat("mpd");
+            }
+
+            const route = format === "mpd" ? "mpd-proxy" : "m3u8-proxy";
+            const proxiedUrl = `/${route}?url=${encodeURIComponent(url)}&headers=${encodeURIComponent(JSON.stringify(headers))}`;
+            document.getElementById("proxied").value = location.origin + proxiedUrl;
+
+            console.log("Using format " + format);
             console.log("Using URL " + url);
             console.log("Using headers " + JSON.stringify(headers));
+            console.log("Proxied URL " + location.origin + proxiedUrl);
 
-            if (Hls.isSupported()) {
-                var video = document.getElementById('hls');
-                var hls = new Hls();
-                hls.loadSource(`/m3u8-proxy?url=${encodeURIComponent(url)}&headers=${encodeURIComponent(JSON.stringify(headers))}`);
-                hls.attachMedia(video);
-                hls.on(Hls.Events.MANIFEST_PARSED, function() {
-                    console.log(`/m3u8-proxy?url=${encodeURIComponent(url)}&headers=${encodeURIComponent(JSON.stringify(headers))}`)
+            document.getElementById("player-placeholder").style.display = "none";
+            destroyPlayers();
+            const video = document.getElementById("video-player");
+
+            if (format === "mpd") {
+                if (typeof dashjs === "undefined") {
+                    alert("dash.js failed to load (no internet?). The proxied URL is still shown above.");
+                    return;
+                }
+                dashPlayer = dashjs.MediaPlayer().create();
+                dashPlayer.initialize(video, proxiedUrl, true);
+                dashPlayer.on(dashjs.MediaPlayer.events.STREAM_INITIALIZED, function () {
+                    console.log("DASH stream initialized through " + proxiedUrl);
+                    // List the available qualities (video, or audio for audio-only streams).
+                    let type = "video";
+                    let qualities = getDashQualities(dashPlayer, type);
+                    if (qualities.length === 0) {
+                        type = "audio";
+                        qualities = getDashQualities(dashPlayer, type);
+                    }
+                    const trackedType = type;
+                    buildQualitySelector(qualities, {
+                        set(value) {
+                            setDashQuality(dashPlayer, trackedType, value);
+                        },
+                    });
+
+                    // List the available audio tracks (languages, commentary, ...).
+                    const audio = getDashAudioTracks(dashPlayer);
+                    buildAudioSelector(
+                        audio.tracks,
+                        {
+                            set(value) {
+                                const entry = audio.tracks.find((m) => String(m.index) === String(value));
+                                if (entry && typeof dashPlayer.setCurrentTrack === "function") {
+                                    dashPlayer.setCurrentTrack(entry.track);
+                                }
+                            },
+                        },
+                        audio.currentIndex
+                    );
                 });
+                dashPlayer.on(dashjs.MediaPlayer.events.QUALITY_CHANGE_RENDERED, function (e) {
+                    if (e.mediaType !== "video" && e.mediaType !== "audio") {
+                        return;
+                    }
+                    // Ignore audio quality changes when a video track exists.
+                    if (e.mediaType === "audio" && getDashQualities(dashPlayer, "video").length > 0) {
+                        return;
+                    }
+                    setCurrentQualityLabel(currentDashQualityLabel(dashPlayer, e.mediaType, e));
+                });
+                dashPlayer.on(dashjs.MediaPlayer.events.TRACK_CHANGE_RENDERED, function (e) {
+                    if (e.mediaType !== "audio") {
+                        return;
+                    }
+                    try {
+                        const current = dashPlayer.getCurrentTrackFor("audio");
+                        if (current) {
+                            syncAudioSelection(current.index);
+                        }
+                    } catch (err) {}
+                });
+                dashPlayer.on(dashjs.MediaPlayer.events.ERROR, function (e) {
+                    console.error("DASH error:", e);
+                });
+            } else {
+                if (Hls.isSupported()) {
+                    hls = new Hls();
+                    hls.loadSource(proxiedUrl);
+                    hls.attachMedia(video);
+                    hls.on(Hls.Events.MANIFEST_PARSED, function () {
+                        console.log("HLS stream initialized through " + proxiedUrl);
+                        const levels = hls.levels || [];
+                        buildQualitySelector(
+                            levels.map((l, i) => ({ index: i, label: qualityLabel(l.height, l.bitrate), bitrate: l.bitrate })),
+                            {
+                                set(value) {
+                                    hls.currentLevel = parseInt(value, 10); // -1 = auto/adaptive
+                                },
+                            }
+                        );
+
+                        // Alternate audio tracks (if the master playlist declares them).
+                        const audio = getHlsAudioTracks(hls);
+                        buildAudioSelector(
+                            audio.tracks,
+                            {
+                                set(value) {
+                                    hls.audioTrack = parseInt(value, 10);
+                                },
+                            },
+                            audio.currentIndex
+                        );
+                    });
+                    hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, function () {
+                        const audio = getHlsAudioTracks(hls);
+                        buildAudioSelector(
+                            audio.tracks,
+                            {
+                                set(value) {
+                                    hls.audioTrack = parseInt(value, 10);
+                                },
+                            },
+                            audio.currentIndex
+                        );
+                    });
+                    hls.on(Hls.Events.LEVEL_SWITCHED, function (evt, data) {
+                        const level = hls.levels && hls.levels[data.level];
+                        if (level) {
+                            setCurrentQualityLabel(qualityLabel(level.height, level.bitrate));
+                        }
+                    });
+                    hls.on(Hls.Events.AUDIO_TRACK_SWITCHED, function (evt, data) {
+                        syncAudioSelection(data.id);
+                    });
+                    hls.on(Hls.Events.ERROR, function (evt, data) {
+                        if (data.fatal) {
+                            console.error("HLS error:", data);
+                        }
+                    });
+                } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
+                    // Safari native HLS (no quality/audio list available)
+                    video.src = proxiedUrl;
+                } else {
+                    alert("HLS is not supported in this browser. The proxied URL is still shown above.");
+                }
+            }
+        }
+
+        function copyProxied() {
+            const input = document.getElementById("proxied");
+            const button = document.getElementById("copy-btn");
+            if (!input.value) {
+                return;
+            }
+            const showCopied = () => {
+                if (!button) {
+                    return;
+                }
+                button.textContent = "Copied \u2713";
+                button.classList.add("copied");
+                setTimeout(() => {
+                    button.textContent = "Copy";
+                    button.classList.remove("copied");
+                }, 1500);
+            };
+            const fallbackCopy = () => {
+                input.select();
+                input.setSelectionRange(0, 99999);
+                document.execCommand("copy");
+                showCopied();
+            };
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(input.value).then(showCopied).catch(fallbackCopy);
+            } else {
+                fallbackCopy();
             }
         }
     </script>
