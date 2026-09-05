@@ -10,7 +10,7 @@
   },
   "name": "m3u8-proxy",
   "description": "Proxy m3u8 files through pure JavaScript.",
-  "version": "0.0.1",
+  "version": "1.0.0",
   "main": "./built/server.js",
   "scripts": {
     "dev": "ts-node src/index.ts",
