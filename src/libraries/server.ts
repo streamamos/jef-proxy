@@ -17,6 +17,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import colors from "colors";
 import axios from "axios";
+import { XMLParser, XMLBuilder } from "fast-xml-parser";
 
 function withCORS(headers, request) {
     headers["access-control-allow-origin"] = "*";
@@ -302,7 +303,7 @@ function getHandler(options, proxy) {
                     return;
                 }
                 const url = uri.searchParams.get("url");
-                return proxyM3U8(url ?? "", headers, res);
+                return proxyM3U8(url ?? "", headers, req, res);
             } else if (uri.pathname === "/ts-proxy") {
                 let headers = {};
                 try {
@@ -314,6 +315,28 @@ function getHandler(options, proxy) {
                 }
                 const url = uri.searchParams.get("url");
                 return proxyTs(url ?? "", headers, req, res);
+            } else if (uri.pathname === "/mpd-proxy") {
+                let headers = {};
+                try {
+                    headers = JSON.parse(uri.searchParams.get("headers") ?? "{}");
+                } catch (e: any) {
+                    res.writeHead(500);
+                    res.end(e.message);
+                    return;
+                }
+                const url = uri.searchParams.get("url");
+                return proxyMPD(url ?? "", headers, req, res);
+            } else if (uri.pathname === "/segment-proxy") {
+                let headers = {};
+                try {
+                    headers = JSON.parse(uri.searchParams.get("headers") ?? "{}");
+                } catch (e: any) {
+                    res.writeHead(500);
+                    res.end(e.message);
+                    return;
+                }
+                const url = uri.searchParams.get("url");
+                return proxySegment(url ?? "", headers, req, res);
             } else if (uri.pathname === "/") {
                 return res.end(readFileSync(join(__dirname, "../index.html")));
             } else {
@@ -435,6 +458,27 @@ const host = process.env.HOST || "192.168.1.40";
 const port = process.env.PORT || 8080;
 const web_server_url = process.env.PUBLIC_URL || `http://${host}:${port}`;
 
+/**
+ * Figures out the base URL that gets baked into rewritten manifests and playlists:
+ * 1. PUBLIC_URL, if set (explicit override — only needed when the proxy runs behind
+ *    a reverse proxy and is reachable under a different public address);
+ * 2. otherwise whatever host the client actually used to reach us (the Host header),
+ *    so playback automatically works via 127.0.0.1, localhost, a LAN IP or a domain
+ *    without any configuration.
+ */
+function getProxyBaseUrl(req: http.IncomingMessage): string {
+    if (process.env.PUBLIC_URL) {
+        return web_server_url;
+    }
+    const hostHeader = req?.headers?.host;
+    if (hostHeader) {
+        const conn: any = req.connection ?? req.socket;
+        const isHttps = conn?.encrypted || /^\s*https/.test(String(req.headers["x-forwarded-proto"] ?? ""));
+        return `${isHttps ? "https" : "http"}://${hostHeader}`;
+    }
+    return web_server_url;
+}
+
 export default function server() {
     const originBlacklist = parseEnvList(process.env.CORSANYWHERE_BLACKLIST);
     const originWhitelist = parseEnvList(process.env.CORSANYWHERE_WHITELIST);
@@ -552,19 +596,22 @@ function createRateLimitChecker(CORSANYWHERE_RATELIMIT) {
  * @param headers JSON headers
  * @param res Server response object
  */
-export async function proxyM3U8(url: string, headers: any, res: http.ServerResponse) {
-    const req = await axios(url, {
+export async function proxyM3U8(url: string, headers: any, req, res: http.ServerResponse) {
+    // Bake in the host the client actually used (127.0.0.1, localhost, LAN IP,
+    // domain, ...) unless PUBLIC_URL explicitly overrides it.
+    const proxy_base_url = getProxyBaseUrl(req);
+    const response = await axios(url, {
         headers: headers,
     }).catch((err) => {
         res.writeHead(500);
         res.end(err.message);
         return null;
     });
-    if (!req) {
+    if (!response) {
         return;
     }
 
-    const m3u8 = req.data;
+    const m3u8 = response.data;
     if (m3u8.includes("RESOLUTION=")) {
         // Deals with the master m3u8 and replaces all sub-m3u8 files (quality m3u8 files basically) to use the m3u8 proxy.
         // So if there is 360p, 480p, etc. Instead, the URL's of those m3u8 files will be replaced with the proxy URL.
@@ -575,21 +622,21 @@ export async function proxyM3U8(url: string, headers: any, res: http.ServerRespo
                 if (line.startsWith("#EXT-X-KEY:")) {
                     const newLine = line.replace(/URI="([^"]+)"/, (match, keyUri) => {
                         const absoluteKeyUrl = new URL(keyUri, url).href;
-                        const proxiedUrl = `${web_server_url}/ts-proxy?url=${encodeURIComponent(absoluteKeyUrl)}&headers=${encodeURIComponent(JSON.stringify(headers))}`;
+                        const proxiedUrl = `${proxy_base_url}/ts-proxy?url=${encodeURIComponent(absoluteKeyUrl)}&headers=${encodeURIComponent(JSON.stringify(headers))}`;
                         return `URI="${proxiedUrl}"`;
                     });
                     newLines.push(newLine);
                 } else if (line.startsWith("#EXT-X-MAP:")) {
                     const newLine = line.replace(/URI="([^"]+)"/, (match, mapUri) => {
                         const absoluteMapUrl = new URL(mapUri, url).href;
-                        const proxiedUrl = `${web_server_url}/ts-proxy?url=${encodeURIComponent(absoluteMapUrl)}&headers=${encodeURIComponent(JSON.stringify(headers))}`;
+                        const proxiedUrl = `${proxy_base_url}/ts-proxy?url=${encodeURIComponent(absoluteMapUrl)}&headers=${encodeURIComponent(JSON.stringify(headers))}`;
                         return `URI="${proxiedUrl}"`;
                     });
                     newLines.push(newLine);
                 } else if (line.startsWith("#EXT-X-MEDIA:") && line.includes('URI="')) {
                     const newLine = line.replace(/URI="([^"]+)"/, (match, relativeUri) => {
                         const absoluteUri = new URL(relativeUri, url).href;
-                        return `URI="${web_server_url}/m3u8-proxy?url=${encodeURIComponent(absoluteUri)}&headers=${encodeURIComponent(JSON.stringify(headers))}"`;
+                        return `URI="${proxy_base_url}/m3u8-proxy?url=${encodeURIComponent(absoluteUri)}&headers=${encodeURIComponent(JSON.stringify(headers))}"`;
                     });
                     newLines.push(newLine);
                 } else {
@@ -597,7 +644,7 @@ export async function proxyM3U8(url: string, headers: any, res: http.ServerRespo
                 }
             } else {
                 const uri = new URL(line, url);
-                newLines.push(`${web_server_url + "/m3u8-proxy?url=" + encodeURIComponent(uri.href) + "&headers=" + encodeURIComponent(JSON.stringify(headers))}`);
+                newLines.push(`${proxy_base_url + "/m3u8-proxy?url=" + encodeURIComponent(uri.href) + "&headers=" + encodeURIComponent(JSON.stringify(headers))}`);
             }
         }
 
@@ -620,14 +667,14 @@ export async function proxyM3U8(url: string, headers: any, res: http.ServerRespo
                 if (line.startsWith("#EXT-X-KEY:")) {
                     const newLine = line.replace(/URI="([^"]+)"/, (match, keyUri) => {
                         const absoluteKeyUrl = new URL(keyUri, url).href;
-                        const proxiedUrl = `${web_server_url}/ts-proxy?url=${encodeURIComponent(absoluteKeyUrl)}&headers=${encodeURIComponent(JSON.stringify(headers))}`;
+                        const proxiedUrl = `${proxy_base_url}/ts-proxy?url=${encodeURIComponent(absoluteKeyUrl)}&headers=${encodeURIComponent(JSON.stringify(headers))}`;
                         return `URI="${proxiedUrl}"`;
                     });
                     newLines.push(newLine);
                 } else if (line.startsWith("#EXT-X-MAP:")) {
                     const newLine = line.replace(/URI="([^"]+)"/, (match, mapUri) => {
                         const absoluteMapUrl = new URL(mapUri, url).href;
-                        const proxiedUrl = `${web_server_url}/ts-proxy?url=${encodeURIComponent(absoluteMapUrl)}&headers=${encodeURIComponent(JSON.stringify(headers))}`;
+                        const proxiedUrl = `${proxy_base_url}/ts-proxy?url=${encodeURIComponent(absoluteMapUrl)}&headers=${encodeURIComponent(JSON.stringify(headers))}`;
                         return `URI="${proxiedUrl}"`;
                     });
                     newLines.push(newLine);
@@ -636,7 +683,7 @@ export async function proxyM3U8(url: string, headers: any, res: http.ServerRespo
                 }
             } else {
                 const uri = new URL(line, url);
-                newLines.push(`${web_server_url}${"/ts-proxy?url=" + encodeURIComponent(uri.href) + "&headers=" + encodeURIComponent(JSON.stringify(headers))}`);
+                newLines.push(`${proxy_base_url}${"/ts-proxy?url=" + encodeURIComponent(uri.href) + "&headers=" + encodeURIComponent(JSON.stringify(headers))}`);
             }
         }
 
@@ -692,9 +739,9 @@ export async function proxyTs(url: string, headers: any, req, res: http.ServerRe
             const proxy = https.request(options, (r) => {
                 r.headers["content-type"] = "video/mp2t";
                 r.headers["access-control-allow-origin"] = "*";
-                r.headers["access-control-allow-methods"] = "*";  
+                r.headers["access-control-allow-methods"] = "*";
                 r.headers["access-control-allow-headers"] = "*";
-                
+
                 res.writeHead(r.statusCode ?? 200, r.headers);
 
                 r.pipe(res, {
@@ -711,7 +758,7 @@ export async function proxyTs(url: string, headers: any, req, res: http.ServerRe
                     res.end();
                 }
             });
-            
+
             req.pipe(proxy, {
                 end: true,
             });
@@ -719,9 +766,9 @@ export async function proxyTs(url: string, headers: any, req, res: http.ServerRe
             const proxy = http.request(options, (r) => {
                 r.headers["content-type"] = "video/mp2t";
                 r.headers["access-control-allow-origin"] = "*";
-                r.headers["access-control-allow-methods"] = "*";  
+                r.headers["access-control-allow-methods"] = "*";
                 r.headers["access-control-allow-headers"] = "*";
-                
+
                 res.writeHead(r.statusCode ?? 200, r.headers);
 
                 r.pipe(res, {
@@ -738,11 +785,390 @@ export async function proxyTs(url: string, headers: any, req, res: http.ServerRe
                     res.end();
                 }
             });
-            
+
             req.pipe(proxy, {
                 end: true,
             });
         }
+    } catch (e: any) {
+        res.writeHead(500);
+        res.end(e.message);
+        return null;
+    }
+}
+
+/* ------------------------------------------------------------------------- *
+ * MPD (DASH) proxying
+ * ------------------------------------------------------------------------- */
+
+const mpdXmlParser = new XMLParser({
+    preserveOrder: true,
+    ignoreAttributes: false,
+    attributeNamePrefix: "@_",
+    parseTagValue: false,
+    parseAttributeValue: false,
+    trimValues: true,
+    commentPropName: "#comment",
+});
+
+const mpdXmlBuilder = new XMLBuilder({
+    preserveOrder: true,
+    ignoreAttributes: false,
+    attributeNamePrefix: "@_",
+    format: false,
+    suppressEmptyNode: true,
+    commentPropName: "#comment",
+});
+
+/** Elements whose attributes hold (possibly relative) URLs, resolved against the base URL of the element they live in. */
+const MPD_URL_ATTRS: Record<string, string[]> = {
+    SegmentURL: ["media", "index"],
+    Initialization: ["sourceURL"],
+    RepresentationIndex: ["sourceURL"],
+};
+
+/** Elements that can carry their own <BaseURL> (and, except for MPD itself, a SegmentTemplate). */
+const MPD_STRUCTURAL_ELEMENTS = ["MPD", "Period", "AdaptationSet", "Representation"];
+
+/** Everything the URL rewriters need to generate proxy URLs: origin headers + the base
+ *  URL of this proxy as the client sees it (so manifests work from any host). */
+type MpdRewriteContext = { headers: any; proxyBase: string };
+
+/**
+ * DASH URL-template tokens: $RepresentationID$, $Number$, $Time$, $Bandwidth$,
+ * $SubNumber$ — each optionally carrying a printf-style format tag such as %05d —
+ * plus the escaped dollar $$. These must reach the player VERBATIM so it can
+ * substitute them: percent-encoding any part of them (e.g. %05d -> %2505d, or
+ * $ -> %24) makes the token unrecognizable, so the player would request the
+ * literal token string as a filename and the origin would 404.
+ */
+function encodeTemplateUrl(templateUrl: string): string {
+    const tokenRegex = /\$(?:RepresentationID|Number|Time|Bandwidth|SubNumber)(?:%0\d+d)?\$|\$\$/g;
+    let out = "";
+    let lastIndex = 0;
+    let match;
+    while ((match = tokenRegex.exec(templateUrl)) !== null) {
+        out += encodeURIComponent(templateUrl.slice(lastIndex, match.index));
+        out += match[0]; // keep $Token$ / $Token%0Nd$ / $$ verbatim for the player
+        lastIndex = match.index + match[0].length;
+    }
+    out += encodeURIComponent(templateUrl.slice(lastIndex));
+    return out;
+}
+
+function proxiedSegmentUrl(absoluteUrl: string, ctx: MpdRewriteContext, isTemplate = false): string {
+    const encoded = isTemplate ? encodeTemplateUrl(absoluteUrl) : encodeURIComponent(absoluteUrl);
+    return `${ctx.proxyBase}/segment-proxy?url=${encoded}&headers=${encodeURIComponent(JSON.stringify(ctx.headers))}`;
+}
+
+function proxiedMpdUrl(absoluteUrl: string, ctx: MpdRewriteContext): string {
+    return `${ctx.proxyBase}/mpd-proxy?url=${encodeURIComponent(absoluteUrl)}&headers=${encodeURIComponent(JSON.stringify(ctx.headers))}`;
+}
+
+function mpdTagOf(node: any): string | null {
+    const key = Object.keys(node).find((k) => k !== ":@");
+    return key ?? null;
+}
+
+function mpdAttrsOf(node: any): Record<string, any> {
+    if (!node[":@"]) {
+        node[":@"] = {};
+    }
+    return node[":@"];
+}
+
+function mpdGetText(node: any): string | null {
+    const tag = mpdTagOf(node);
+    if (!tag || !Array.isArray(node[tag])) {
+        return null;
+    }
+    for (const child of node[tag]) {
+        if (child && typeof child["#text"] === "string" && child["#text"].trim() !== "") {
+            return child["#text"];
+        }
+    }
+    return null;
+}
+
+function mpdSetText(node: any, value: string): void {
+    const tag = mpdTagOf(node);
+    if (!tag) {
+        return;
+    }
+    for (const child of node[tag]) {
+        if (child && typeof child["#text"] === "string") {
+            child["#text"] = value;
+            return;
+        }
+    }
+    node[tag].unshift({ "#text": value });
+}
+
+function mpdFindChild(children: any[], tag: string): any | null {
+    for (const node of children) {
+        if (mpdTagOf(node) === tag) {
+            return node;
+        }
+    }
+    return null;
+}
+
+/**
+ * Resolves the effective base URL of the element owning `children`:
+ * its first <BaseURL> child resolved against `parentBase`.
+ * (A <Location> is only a reload hint for players, not a base URL, so it is
+ * deliberately not part of the chain.)
+ */
+function mpdResolveBase(children: any[], parentBase: string): string {
+    const baseURL = mpdFindChild(children, "BaseURL");
+    const baseURLText = baseURL && mpdGetText(baseURL);
+    if (baseURLText) {
+        try {
+            return new URL(baseURLText, parentBase).href;
+        } catch {}
+    }
+    return parentBase;
+}
+
+/** Rewrites the media/initialization templates of a SegmentTemplate used by a Representation. */
+function rewriteSegmentTemplate(templateNode: any, base: string, ctx: MpdRewriteContext, fallbackTemplate: any | null): void {
+    const attrs = mpdAttrsOf(templateNode);
+    const fallbackAttrs = fallbackTemplate ? fallbackTemplate[":@"] ?? {} : {};
+    for (const attr of ["media", "initialization"]) {
+        const value = attrs["@_" + attr] ?? fallbackAttrs["@_" + attr];
+        if (typeof value === "string" && value) {
+            try {
+                attrs["@_" + attr] = proxiedSegmentUrl(new URL(value, base).href, ctx, true);
+            } catch {}
+        }
+    }
+}
+
+/** Inserts a cloned SegmentTemplate into a Representation at a schema-friendly position. */
+function mpdInsertTemplate(kids: any[], templateNode: any): void {
+    let index = 0;
+    while (index < kids.length) {
+        const tag = mpdTagOf(kids[index]);
+        if (tag === "#text" || tag === "#comment" || tag === "BaseURL" || tag === "SubRepresentation") {
+            index++;
+        } else {
+            break;
+        }
+    }
+    kids.splice(index, 0, templateNode);
+}
+
+/**
+ * Walks the parsed MPD tree and rewrites every URL so playback traffic goes
+ * through this proxy.
+ *
+ * @param children          child nodes of the element being processed
+ * @param parentBase        effective base URL of the parent element (used to resolve
+ *                          this element's own <BaseURL>/<Location> text)
+ * @param ownerBase         effective base URL of the element that owns `children`
+ * @param ctx               origin headers + this proxy's base URL as the client sees it
+ * @param inheritedTemplate nearest <SegmentTemplate> at this level or above (unrewritten)
+ */
+function processMpdChildren(children: any[], parentBase: string, ownerBase: string, ctx: MpdRewriteContext, inheritedTemplate: any | null): void {
+    for (const node of children) {
+        const tag = mpdTagOf(node);
+        if (!tag || tag === "#text" || tag === "#comment") {
+            continue;
+        }
+        const kids: any[] = Array.isArray(node[tag]) ? node[tag] : [];
+
+        if (tag === "BaseURL") {
+            // Resolves against the parent's base (per the DASH base URL chain).
+            const text = mpdGetText(node);
+            if (text) {
+                try {
+                    mpdSetText(node, proxiedSegmentUrl(new URL(text, parentBase).href, ctx));
+                } catch {}
+            }
+            continue;
+        }
+
+        if (tag === "Location") {
+            const text = mpdGetText(node);
+            if (text) {
+                try {
+                    mpdSetText(node, proxiedMpdUrl(new URL(text, parentBase).href, ctx));
+                } catch {}
+            }
+            continue;
+        }
+
+        if (tag === "UTCTiming") {
+            const attrs = mpdAttrsOf(node);
+            const scheme = String(attrs["@_schemeIdUri"] ?? "");
+            if (/^urn:mpeg:dash:utc:http/i.test(scheme) && attrs["@_value"]) {
+                try {
+                    attrs["@_value"] = proxiedSegmentUrl(new URL(attrs["@_value"], ownerBase).href, ctx);
+                } catch {}
+            }
+            continue;
+        }
+
+        if (MPD_STRUCTURAL_ELEMENTS.includes(tag)) {
+            const subBase = mpdResolveBase(kids, ownerBase);
+            const ownTemplate = mpdFindChild(kids, "SegmentTemplate");
+            const effectiveTemplate = ownTemplate ?? inheritedTemplate;
+
+            if (tag === "Representation" && effectiveTemplate) {
+                if (ownTemplate) {
+                    rewriteSegmentTemplate(ownTemplate, subBase, ctx, inheritedTemplate);
+                } else {
+                    // The template was declared higher up (Period/AdaptationSet) but
+                    // its URLs resolve against THIS representation's base URL (which
+                    // may include a <BaseURL> of its own). Clone it down here,
+                    // rewritten, so the clone takes precedence over the original.
+                    const clone = JSON.parse(JSON.stringify(effectiveTemplate));
+                    rewriteSegmentTemplate(clone, subBase, ctx, null);
+                    mpdInsertTemplate(kids, clone);
+                }
+            }
+
+            processMpdChildren(kids, ownerBase, subBase, ctx, effectiveTemplate);
+            continue;
+        }
+
+        // Any other element: rewrite URL attributes against the owning element's base.
+        const urlAttrs = MPD_URL_ATTRS[tag];
+        if (urlAttrs) {
+            const attrs = mpdAttrsOf(node);
+            for (const attr of urlAttrs) {
+                const value = attrs["@_" + attr];
+                if (typeof value === "string" && value) {
+                    try {
+                        attrs["@_" + attr] = proxiedSegmentUrl(new URL(value, ownerBase).href, ctx);
+                    } catch {}
+                }
+            }
+        }
+
+        processMpdChildren(kids, parentBase, ownerBase, ctx, inheritedTemplate);
+    }
+}
+
+/**
+ * @description Proxies MPD (DASH manifest) files and rewrites all URLs so that
+ *              segments, initialization segments and everything else are fetched
+ *              through this proxy.
+ * @param headers JSON headers
+ * @param res Server response object
+ */
+export async function proxyMPD(url: string, headers: any, req, res: http.ServerResponse) {
+    const ctx: MpdRewriteContext = { headers: headers, proxyBase: getProxyBaseUrl(req) };
+    const response = await axios
+        .get(url, {
+            headers: headers,
+            responseType: "text",
+            transformResponse: [(data: any) => data],
+        })
+        .catch((err) => {
+            const message = err?.response ? `Upstream responded with status ${err.response.status}` : err?.message ?? "Failed to fetch MPD";
+            if (!res.headersSent) {
+                res.writeHead(502);
+            }
+            res.end(message);
+            return null;
+        });
+    if (!response) {
+        return;
+    }
+
+    // Use the final URL after redirects as the base for resolving relative URLs.
+    const finalUrl: string = response.request?.res?.responseUrl || url;
+    const mpd: string = response.data;
+
+    let doc: any;
+    try {
+        doc = mpdXmlParser.parse(mpd);
+    } catch (e: any) {
+        res.writeHead(502);
+        res.end("Failed to parse MPD: " + e.message);
+        return;
+    }
+
+    try {
+        processMpdChildren(doc, finalUrl, finalUrl, ctx, null);
+    } catch (e: any) {
+        res.writeHead(500);
+        res.end("Failed to rewrite MPD: " + e.message);
+        return;
+    }
+
+    const output = mpdXmlBuilder.build(doc);
+
+    // Removes headers that are not needed for the client.
+    ["Access-Control-Allow-Origin", "Access-Control-Allow-Methods", "Access-Control-Allow-Headers", "Access-Control-Max-Age", "Access-Control-Allow-Credentials", "Access-Control-Expose-Headers", "Access-Control-Request-Method", "Access-Control-Request-Headers", "Origin", "Vary", "Referer", "Server", "x-cache", "via", "x-amz-cf-pop", "x-amz-cf-id"].map((header) => res.removeHeader(header));
+
+    // You need these headers so that the client recognizes the response as an MPD.
+    res.setHeader("Content-Type", "application/dash+xml");
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Headers", "*");
+    res.setHeader("Access-Control-Allow-Methods", "*");
+
+    res.end(output);
+}
+
+/**
+ * @description Proxies DASH segments (init .mp4, media .m4s, webm, vtt, ...).
+ *              Unlike ts-proxy it keeps the upstream Content-Type and forwards
+ *              Range requests, both of which DASH players rely on.
+ * @param headers JSON headers
+ * @param req Client request object
+ * @param res Server response object
+ */
+export async function proxySegment(url: string, headers: any, req, res: http.ServerResponse) {
+    const forceHTTPS = url.startsWith("https://");
+    const uri = new URL(url);
+
+    const requestHeaders: Record<string, string> = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/80.0.3987.132 Safari/537.36",
+        ...headers,
+    };
+    // DASH makes heavy use of byte ranges (SegmentBase indexRange, mediaRange, ...).
+    if (req.headers.range) {
+        requestHeaders["Range"] = req.headers.range as string;
+    }
+
+    const options = {
+        hostname: uri.hostname,
+        port: uri.port || undefined,
+        path: uri.pathname + uri.search,
+        method: req.method,
+        headers: requestHeaders,
+    };
+
+    const transport = forceHTTPS ? https : http;
+
+    try {
+        const proxy = transport.request(options, (r) => {
+            // Keep the upstream Content-Type (video/mp4 for init segments,
+            // video/iso.segment for .m4s, text/vtt for subtitles, ...).
+            if (!r.headers["content-type"]) {
+                r.headers["content-type"] = "application/octet-stream";
+            }
+            r.headers["access-control-allow-origin"] = "*";
+            r.headers["access-control-allow-methods"] = "*";
+            r.headers["access-control-allow-headers"] = "*";
+
+            res.writeHead(r.statusCode ?? 200, r.headers);
+            r.pipe(res, { end: true });
+        });
+
+        proxy.on("error", (err) => {
+            console.error("segment-proxy upstream error:", err.message);
+            if (!res.headersSent) {
+                res.writeHead(502);
+                res.end("Bad gateway: " + err.message);
+            } else if (!res.writableEnded) {
+                res.end();
+            }
+        });
+
+        req.pipe(proxy, { end: true });
     } catch (e: any) {
         res.writeHead(500);
         res.end(e.message);
