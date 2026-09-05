@@ -33,5 +33,14 @@ http://localhost:3030/m3u8-proxy?url=https%3A%2F%2Fojkx.vizcloud.co%2Fsimple%2FE
 ```
 The URL in this case is `https://ojkx.vizcloud.co/simple/EqPFJvsQWADtjDlGha7rC8UurFwHuLiwTk17rqk+wYMnU94US2El_Po4w12gXe6GptOSQtc/br/list.m3u8#.mp4` and the headers are `{"Referer": "https://9anime.pl"}`. This will then send a request to the m3u8 using the headers, modify the content to use the ts proxy, then proxy each ts file using a CORS proxy. If you need help, please join my [Discord](https://discord.gg/F87wYBtnkC).
 
+### MPD (DASH) files
+To proxy DASH manifests, use the `/mpd-proxy` route. It works exactly like `/m3u8-proxy` (URL + headers):
+```
+http://localhost:3030/mpd-proxy?url=https%3A%2F%2Fexample.com%2Fstream%2Fmanifest.mpd&headers=%7B%22Referer%22%3A%22https%3A%2F%2Fexample.com%22%7D
+```
+The manifest is fetched with your headers, then every URL inside it is rewritten so that initialization segments, media segments, subtitle files, keys and `<BaseURL>`/`<Location>` references are streamed back through `/segment-proxy` (which forwards `Range` requests and keeps the upstream `Content-Type`, both of which DASH players rely on). URL templates such as `$RepresentationID$` and `$Number$` are preserved so the player can resolve them itself, and `SegmentTemplate`s declared at the Period/AdaptationSet level are cloned into each `<Representation>` with the correct base URL.
+
+Known limitation: rare manifests that combine an `<AdaptationSet>`-level `<SegmentList>`/`<SegmentBase>` with per-`<Representation>` `<BaseURL>`s resolve those URLs against the AdaptationSet base.
+
 ## Credit
 Inspired by [this](https://github.com/chaycee/M3U8Proxy) repository. I received some help from [chaycee](https://github.com/chaycee) as well. This project also uses code from [this CORS proxy](https://github.com/Rob--W/cors-anywhere).
