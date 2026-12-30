@@ -18,6 +18,8 @@ import { join } from "node:path";
 import colors from "colors";
 import axios from "axios";
 import { XMLParser, XMLBuilder } from "fast-xml-parser";
+import crypto from "node:crypto";
+import zlib from "node:zlib";
 
 function withCORS(headers, request) {
     headers["access-control-allow-origin"] = "*";
@@ -337,6 +339,14 @@ function getHandler(options, proxy) {
                 }
                 const url = uri.searchParams.get("url");
                 return proxySegment(url ?? "", headers, req, res);
+            } else if (uri.pathname === "/version" || uri.pathname === "/version/") {
+                res.writeHead(200, {
+                    "content-type": "application/json",
+                    "access-control-allow-origin": "*",
+                    "cache-control": "no-store",
+                });
+                res.end(JSON.stringify({ version: PROXY_VERSION }));
+                return;
             } else if (uri.pathname === "/") {
                 return res.end(readFileSync(join(__dirname, "../index.html")));
             } else {
@@ -458,6 +468,23 @@ const host = process.env.HOST || "192.168.1.40";
 const port = process.env.PORT || 8080;
 const web_server_url = process.env.PUBLIC_URL || `http://${host}:${port}`;
 
+/** Version of the segment-decoding pipeline.
+ *
+ *  It is baked into every proxy URL the playlist rewriters emit (`&v=<ver>`).
+ *  Why: segment responses were (and by other builds still are) cacheable for a
+ *  long time (the CDN itself sends `cache-control: max-age=31536000`, which the
+ *  stock proxyTs relays verbatim; older FLYA builds also served passthrough with
+ *  `max-age=86400`). A browser that once loaded a stream with an older build can
+ *  therefore hold RAW image bytes (BMP/WebP) cached under a ts-proxy URL and keep
+ *  feeding them to hls.js forever, no matter what the server returns today. That
+ *  produces exactly the "bufferAddCodecError: audio/mpeg;codecs=mp4a.40.2" error.
+ *  Changing the URL defeats every stale cache entry at once — bump this constant
+ *  whenever decoding behaviour changes. */
+const PROXY_VERSION = "8";
+
+/** Cache-busting query suffix appended to every rewritten proxy URL. */
+const PROXY_VERSION_QS = `&v=${PROXY_VERSION}`;
+
 /**
  * Figures out the base URL that gets baked into rewritten manifests and playlists:
  * 1. PUBLIC_URL, if set (explicit override — only needed when the proxy runs behind
@@ -515,6 +542,16 @@ export default function server() {
         },
     }).listen(port, Number(host), function () {
         console.log(colors.green("Server running on ") + colors.blue(`${web_server_url}`));
+        console.log(colors.green("Segment decoder build: ") + colors.blue(`v${PROXY_VERSION} (FLYA WebP + FLYX BMP/PNG)`));
+        // FLYA (TokPixelPlayback) segments can only be decoded when sharp loads.
+        // Say so loudly at boot: a broken sharp install silently breaks playback
+        // for FLYA streams ("bufferAddCodecError audio/mpeg;codecs=mp4a.40.2" in the player).
+        try {
+            loadSharp();
+            console.log(colors.green("FLYA segment decoder ready ") + colors.blue("(sharp ok)"));
+        } catch (e: any) {
+            console.error(colors.red("FLYA segment decoder UNAVAILABLE: ") + (e?.message ?? e));
+        }
     });
 }
 
@@ -622,21 +659,21 @@ export async function proxyM3U8(url: string, headers: any, req, res: http.Server
                 if (line.startsWith("#EXT-X-KEY:")) {
                     const newLine = line.replace(/URI="([^"]+)"/, (match, keyUri) => {
                         const absoluteKeyUrl = new URL(keyUri, url).href;
-                        const proxiedUrl = `${proxy_base_url}/ts-proxy?url=${encodeURIComponent(absoluteKeyUrl)}&headers=${encodeURIComponent(JSON.stringify(headers))}`;
+                        const proxiedUrl = `${proxy_base_url}/ts-proxy?url=${encodeURIComponent(absoluteKeyUrl)}&headers=${encodeURIComponent(JSON.stringify(headers))}${PROXY_VERSION_QS}`;
                         return `URI="${proxiedUrl}"`;
                     });
                     newLines.push(newLine);
                 } else if (line.startsWith("#EXT-X-MAP:")) {
                     const newLine = line.replace(/URI="([^"]+)"/, (match, mapUri) => {
                         const absoluteMapUrl = new URL(mapUri, url).href;
-                        const proxiedUrl = `${proxy_base_url}/ts-proxy?url=${encodeURIComponent(absoluteMapUrl)}&headers=${encodeURIComponent(JSON.stringify(headers))}`;
+                        const proxiedUrl = `${proxy_base_url}/ts-proxy?url=${encodeURIComponent(absoluteMapUrl)}&headers=${encodeURIComponent(JSON.stringify(headers))}${PROXY_VERSION_QS}`;
                         return `URI="${proxiedUrl}"`;
                     });
                     newLines.push(newLine);
                 } else if (line.startsWith("#EXT-X-MEDIA:") && line.includes('URI="')) {
                     const newLine = line.replace(/URI="([^"]+)"/, (match, relativeUri) => {
                         const absoluteUri = new URL(relativeUri, url).href;
-                        return `URI="${proxy_base_url}/m3u8-proxy?url=${encodeURIComponent(absoluteUri)}&headers=${encodeURIComponent(JSON.stringify(headers))}"`;
+                        return `URI="${proxy_base_url}/m3u8-proxy?url=${encodeURIComponent(absoluteUri)}&headers=${encodeURIComponent(JSON.stringify(headers))}${PROXY_VERSION_QS}"`;
                     });
                     newLines.push(newLine);
                 } else {
@@ -644,7 +681,7 @@ export async function proxyM3U8(url: string, headers: any, req, res: http.Server
                 }
             } else {
                 const uri = new URL(line, url);
-                newLines.push(`${proxy_base_url + "/m3u8-proxy?url=" + encodeURIComponent(uri.href) + "&headers=" + encodeURIComponent(JSON.stringify(headers))}`);
+                newLines.push(`${proxy_base_url + "/m3u8-proxy?url=" + encodeURIComponent(uri.href) + "&headers=" + encodeURIComponent(JSON.stringify(headers)) + PROXY_VERSION_QS}`);
             }
         }
 
@@ -655,6 +692,8 @@ export async function proxyM3U8(url: string, headers: any, req, res: http.Server
         res.setHeader("Access-Control-Allow-Origin", "*");
         res.setHeader("Access-Control-Allow-Headers", "*");
         res.setHeader("Access-Control-Allow-Methods", "*");
+        res.setHeader("Cache-Control", "no-store");
+        res.setHeader("X-Ts-Proxy-Version", PROXY_VERSION);
 
         res.end(newLines.join("\n"));
         return;
@@ -667,14 +706,14 @@ export async function proxyM3U8(url: string, headers: any, req, res: http.Server
                 if (line.startsWith("#EXT-X-KEY:")) {
                     const newLine = line.replace(/URI="([^"]+)"/, (match, keyUri) => {
                         const absoluteKeyUrl = new URL(keyUri, url).href;
-                        const proxiedUrl = `${proxy_base_url}/ts-proxy?url=${encodeURIComponent(absoluteKeyUrl)}&headers=${encodeURIComponent(JSON.stringify(headers))}`;
+                        const proxiedUrl = `${proxy_base_url}/ts-proxy?url=${encodeURIComponent(absoluteKeyUrl)}&headers=${encodeURIComponent(JSON.stringify(headers))}${PROXY_VERSION_QS}`;
                         return `URI="${proxiedUrl}"`;
                     });
                     newLines.push(newLine);
                 } else if (line.startsWith("#EXT-X-MAP:")) {
                     const newLine = line.replace(/URI="([^"]+)"/, (match, mapUri) => {
                         const absoluteMapUrl = new URL(mapUri, url).href;
-                        const proxiedUrl = `${proxy_base_url}/ts-proxy?url=${encodeURIComponent(absoluteMapUrl)}&headers=${encodeURIComponent(JSON.stringify(headers))}`;
+                        const proxiedUrl = `${proxy_base_url}/ts-proxy?url=${encodeURIComponent(absoluteMapUrl)}&headers=${encodeURIComponent(JSON.stringify(headers))}${PROXY_VERSION_QS}`;
                         return `URI="${proxiedUrl}"`;
                     });
                     newLines.push(newLine);
@@ -683,7 +722,7 @@ export async function proxyM3U8(url: string, headers: any, req, res: http.Server
                 }
             } else {
                 const uri = new URL(line, url);
-                newLines.push(`${proxy_base_url}${"/ts-proxy?url=" + encodeURIComponent(uri.href) + "&headers=" + encodeURIComponent(JSON.stringify(headers))}`);
+                newLines.push(`${proxy_base_url}${"/ts-proxy?url=" + encodeURIComponent(uri.href) + "&headers=" + encodeURIComponent(JSON.stringify(headers)) + PROXY_VERSION_QS}`);
             }
         }
 
@@ -695,104 +734,534 @@ export async function proxyM3U8(url: string, headers: any, req, res: http.Server
         res.setHeader("Access-Control-Allow-Origin", "*");
         res.setHeader("Access-Control-Allow-Headers", "*");
         res.setHeader("Access-Control-Allow-Methods", "*");
+        res.setHeader("Cache-Control", "no-store");
+        res.setHeader("X-Ts-Proxy-Version", PROXY_VERSION);
 
         res.end(newLines.join("\n"));
         return;
     }
 }
 
+/* ------------------------------------------------------------------------- *
+ * FLYA ("TokPixelPlayback") segment decoding
+ *
+ * Some streams (e.g. tok.1x2.space playlists) do not serve video segments
+ * directly: every segment URL 302-redirects to an image CDN that answers with
+ * a WebP picture. The actual MPEG-TS payload is carried in the ALPHA channel
+ * of that WebP, flat row-major:
+ *
+ *   alpha[0..3]     "FLYA" magic
+ *   alpha[4..7]     0 (reserved)
+ *   alpha[8..11]    u32 BE = 12 + tsLength  ("payload" length)
+ *   alpha[12..43]   SHA-256(payload)
+ *   alpha[44..]     payload = 12-byte fake JPEG SOI/JFIF prefix + MPEG-TS (0x47 sync, 188-byte packets)
+ *
+ * ts-proxy therefore fetches the upstream segment (following redirects),
+ * sniffs the body, and when it is a FLYA WebP it decodes the alpha plane,
+ * verifies the SHA-256, strips the 12-byte prefix and serves real MPEG-TS as
+ * video/mp2t. Players need no modification at all.
+ * ------------------------------------------------------------------------- */
+
+const FLYA_CACHE_MAX_BYTES = Number(process.env.FLYA_CACHE_MB || 64) * 1024 * 1024;
+const flyiaSegmentCache = new Map<string, Buffer>();
+const flyiaInflight = new Map<string, Promise<Buffer>>();
+let flyiaSegmentCacheBytes = 0;
+
+function flyiaCacheGet(key: string): Buffer | undefined {
+    const hit = flyiaSegmentCache.get(key);
+    if (hit) {
+        // Refresh recency (Map preserves insertion order).
+        flyiaSegmentCache.delete(key);
+        flyiaSegmentCache.set(key, hit);
+    }
+    return hit;
+}
+
+function flyiaCacheSet(key: string, value: Buffer): void {
+    if (value.length > FLYA_CACHE_MAX_BYTES) {
+        return;
+    }
+    const existing = flyiaSegmentCache.get(key);
+    if (existing) {
+        flyiaSegmentCacheBytes -= existing.length;
+        flyiaSegmentCache.delete(key);
+    }
+    flyiaSegmentCache.set(key, value);
+    flyiaSegmentCacheBytes += value.length;
+    while (flyiaSegmentCacheBytes > FLYA_CACHE_MAX_BYTES) {
+        const oldest = flyiaSegmentCache.keys().next().value;
+        if (oldest === undefined) {
+            break;
+        }
+        const evicted = flyiaSegmentCache.get(oldest);
+        flyiaSegmentCache.delete(oldest);
+        flyiaSegmentCacheBytes -= evicted?.length ?? 0;
+    }
+}
+
+// Limit simultaneous FLYA decodes: each one holds the WebP + alpha + TS buffers in memory.
+// On small VPSes 20 parallel decodes can spike RSS by hundreds of MB; queueing fixes that.
+const FLYA_MAX_CONCURRENT_DECODES = Number(process.env.FLYA_CONCURRENCY || 2);
+let flyiaActiveDecodes = 0;
+const flyiaDecodeQueue: Array<() => void> = [];
+
+async function withDecodeSlot<T>(fn: () => Promise<T>): Promise<T> {
+    if (flyiaActiveDecodes >= FLYA_MAX_CONCURRENT_DECODES) {
+        await new Promise<void>((resolve) => flyiaDecodeQueue.push(resolve));
+    }
+    flyiaActiveDecodes++;
+    try {
+        return await fn();
+    } finally {
+        flyiaActiveDecodes--;
+        const next = flyiaDecodeQueue.shift();
+        if (next) {
+            next();
+        }
+    }
+}
+
+function isWebp(buffer: Buffer): boolean {
+    return buffer.length >= 12 && buffer.toString("latin1", 0, 4) === "RIFF" && buffer.toString("latin1", 8, 12) === "WEBP";
+}
+
+function isBmp(buffer: Buffer): boolean {
+    return buffer.length >= 2 && buffer[0] === 0x42 && buffer[1] === 0x4d; // "BM"
+}
+
+function isPng(buffer: Buffer): boolean {
+    return (
+        buffer.length >= 8 &&
+        buffer[0] === 0x89 &&
+        buffer[1] === 0x50 &&
+        buffer[2] === 0x4e &&
+        buffer[3] === 0x47 &&
+        buffer[4] === 0x0d &&
+        buffer[5] === 0x0a &&
+        buffer[6] === 0x1a &&
+        buffer[7] === 0x0a
+    );
+}
+
+/* ------------------------------------------------------------------------- *
+ * FLYX ("pixel") segment transport
+ *
+ * Newer segments from the same CDN are not WebP at all: the upstream answers
+ * with a plain 24-bit BMP (or an 8-bit RGB/RGBA PNG). When those images are
+ * decoded and the pixels are read row by row top-down (BGR->RGB for BMP), the
+ * resulting RGB byte stream is:
+ *
+ *   rgb[0..3]    "FLYX" magic
+ *   rgb[4..11]   u64 BE = payload length
+ *   rgb[12..]    payload = raw MPEG-TS (0x47 sync, 188-byte packets)
+ *
+ * (This mirrors the TokPixelPlayback player's own decoder so the proxy serves
+ * the same MPEG-TS the player would have produced in the browser.)
+ * ------------------------------------------------------------------------- */
+
+function flyxPixelsToTs(rgb: Buffer): Buffer {
+    if (rgb.length < 12 || rgb.toString("latin1", 0, 4) !== "FLYX") {
+        throw new Error("Image has no FLYX media marker");
+    }
+    const hi = rgb.readUInt32BE(4);
+    const lo = rgb.readUInt32BE(8);
+    const length = hi * 0x100000000 + lo;
+    if (!Number.isSafeInteger(length) || length > rgb.length - 12) {
+        throw new Error("Invalid FLYX length");
+    }
+    return Buffer.from(rgb.subarray(12, 12 + length));
+}
+
+function decodeFlyxBmp(bmp: Buffer): Buffer {
+    if (bmp.length < 54) {
+        throw new Error("Incomplete BMP");
+    }
+    const fileSize = bmp.readUInt32LE(2);
+    const pixelOffset = bmp.readUInt32LE(10);
+    if (pixelOffset < 54 || fileSize <= pixelOffset || fileSize > bmp.length) {
+        throw new Error("Invalid BMP length");
+    }
+    const width = bmp.readInt32LE(18);
+    const rawHeight = bmp.readInt32LE(22);
+    const height = Math.abs(rawHeight);
+    const planes = bmp.readUInt16LE(26);
+    const bpp = bmp.readUInt16LE(28);
+    const compression = bmp.readUInt32LE(30);
+    const stride = Math.floor((width * 3 + 3) / 4) * 4;
+    if (width < 1 || height < 1 || planes !== 1 || bpp !== 24 || compression !== 0) {
+        throw new Error("Invalid 24-bit BMP");
+    }
+    // Same limit the TokPixelPlayback player enforces: the pixel area may not
+    // exceed the declared file size (minus header) nor 256 MiB.
+    const limit = Math.min(fileSize - pixelOffset, 256 * 1024 * 1024);
+    if (stride * height > limit) {
+        throw new Error("Incomplete BMP");
+    }
+    const rgb = Buffer.allocUnsafe(width * height * 3);
+    let out = 0;
+    for (let y = 0; y < height; y++) {
+        const srcRow = rawHeight > 0 ? height - 1 - y : y;
+        let p = pixelOffset + srcRow * stride;
+        for (let x = 0; x < width; x++, p += 3) {
+            rgb[out++] = bmp[p + 2]; // R
+            rgb[out++] = bmp[p + 1]; // G
+            rgb[out++] = bmp[p]; // B
+        }
+    }
+    return flyxPixelsToTs(rgb);
+}
+
+function decodeFlyxPng(png: Buffer): Buffer {
+    // Straight 8-bit RGB (color type 2) or RGBA (color type 6), non-interlaced.
+    if (png.length < 8) {
+        throw new Error("Incomplete PNG");
+    }
+    let offset = 8;
+    let width = 0;
+    let height = 0;
+    let colorType = -1;
+    let seenIend = false;
+    const idat: Buffer[] = [];
+    while (offset + 12 <= png.length) {
+        const chunkLength = png.readUInt32BE(offset);
+        const chunkEnd = offset + 12 + chunkLength;
+        if (chunkEnd > png.length) {
+            throw new Error("Incomplete PNG");
+        }
+        const type = png.toString("latin1", offset + 4, offset + 8);
+        if (type === "IHDR") {
+            width = png.readUInt32BE(offset + 8);
+            height = png.readUInt32BE(offset + 12);
+            const bitDepth = png[offset + 16];
+            colorType = png[offset + 17];
+            const compression = png[offset + 18];
+            const filter = png[offset + 19];
+            const interlace = png[offset + 20];
+            if (bitDepth !== 8 || (colorType !== 2 && colorType !== 6) || compression !== 0 || filter !== 0 || interlace !== 0) {
+                throw new Error("Unsupported pixel PNG format");
+            }
+        } else if (type === "IDAT") {
+            idat.push(png.subarray(offset + 8, offset + 8 + chunkLength));
+        } else if (type === "IEND") {
+            seenIend = true;
+            break;
+        }
+        offset = chunkEnd;
+    }
+    if (!seenIend) {
+        throw new Error("PNG has no IEND");
+    }
+    const bpp = colorType === 2 ? 3 : 4;
+    const lineBytes = width * bpp;
+    const expected = (lineBytes + 1) * height;
+    if (!width || !height || expected > 0x100 * 0x400 * 0x400) {
+        throw new Error("PNG too large");
+    }
+    const inflated = zlib.inflateSync(Buffer.concat(idat), { maxOutputLength: expected });
+    if (inflated.length !== expected) {
+        throw new Error("Incomplete pixel data");
+    }
+    const rgb = Buffer.allocUnsafe(width * height * 3);
+    let prev = Buffer.alloc(lineBytes);
+    let cur = Buffer.alloc(lineBytes);
+    const paeth = (a: number, b: number, c: number) => {
+        const pa = Math.abs(b - c);
+        const pb = Math.abs(a - c);
+        const pc = Math.abs(a + b - 2 * c);
+        return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+    };
+    let out = 0;
+    for (let y = 0; y < height; y++) {
+        const base = y * (lineBytes + 1);
+        const filterType = inflated[base];
+        if (filterType > 4) {
+            throw new Error("Unknown PNG filter");
+        }
+        for (let x = 0; x < lineBytes; x++) {
+            const raw = inflated[base + 1 + x];
+            const left = x >= bpp ? cur[x - bpp] : 0;
+            const up = prev[x];
+            const upLeft = x >= bpp ? prev[x - bpp] : 0;
+            cur[x] = (raw + (filterType === 0 ? 0 : filterType === 1 ? left : filterType === 2 ? up : filterType === 3 ? (left + up) >> 1 : paeth(left, up, upLeft))) & 0xff;
+        }
+        for (let x = 0; x < lineBytes; x += bpp) {
+            rgb[out++] = cur[x];
+            rgb[out++] = cur[x + 1];
+            rgb[out++] = cur[x + 2];
+        }
+        [prev, cur] = [cur, prev];
+    }
+    return flyxPixelsToTs(rgb);
+}
+
+/** Decodes any supported pixel transport (FLYA WebP, FLYX BMP, FLYX PNG) to MPEG-TS. */
+async function decodeImageTransport(body: Buffer): Promise<Buffer> {
+    if (isWebp(body)) {
+        return decodeFlyiaWebp(body);
+    }
+    if (isBmp(body)) {
+        return decodeFlyxBmp(body);
+    }
+    if (isPng(body)) {
+        return decodeFlyxPng(body);
+    }
+    throw new Error("Unsupported image segment format");
+}
+
+function flyiaAlphaToTs(alpha: Buffer): Buffer {
+    if (alpha.length < 56 || alpha.toString("latin1", 0, 4) !== "FLYA") {
+        throw new Error("WebP has no FLYA alpha marker");
+    }
+    const payloadLength = alpha.readUInt32BE(8);
+    if (payloadLength < 12 || 44 + payloadLength > alpha.length) {
+        throw new Error("Invalid FLYA length");
+    }
+    const payload = alpha.subarray(44, 44 + payloadLength);
+    const expected = alpha.subarray(12, 44);
+    const actual = crypto.createHash("sha256").update(payload).digest();
+    if (!actual.equals(expected)) {
+        throw new Error("FLYA checksum mismatch");
+    }
+    for (let offset = 12; offset < payload.length; offset += 188) {
+        if (payload[offset] !== 0x47) {
+            throw new Error("Invalid FLYA transport packet");
+        }
+    }
+    return payload.subarray(12); // strip the 12-byte fake-JPEG prefix -> pure MPEG-TS
+}
+
+// Loaded lazily so a missing/incompatible sharp install can never crash the whole proxy:
+// only FLYA WebP segments need it; every other route keeps working without it.
+function loadSharp(): any {
+    try {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        const sharp = require("sharp");
+        // Memory profile for small VPSes: no libvips operation cache, single decode
+        // thread (segments decode fine serially), sequential reads.
+        try {
+            sharp.cache(false);
+            sharp.concurrency(1);
+        } catch {
+            // older sharp builds may not expose these; ignore
+        }
+        return sharp;
+    } catch (e: any) {
+        throw new Error("sharp is not installed - run 'npm i sharp' to enable FLYA (TokPixelPlayback) segment decoding (" + (e?.message ?? e) + ")");
+    }
+}
+
+async function decodeFlyiaWebp(webp: Buffer): Promise<Buffer> {
+    const sharp = loadSharp();
+    // extractChannel(3) = the alpha plane only: 1 byte/pixel instead of 4, bit-exact
+    // (verified against the reference PIL decode of the same segments).
+    const { data, info } = await sharp(webp, { sequentialRead: true }).extractChannel(3).raw().toBuffer({ resolveWithObject: true });
+    if (info.channels !== 1 || data.length !== info.width * info.height) {
+        throw new Error("Unexpected alpha channel layout");
+    }
+    return flyiaAlphaToTs(data);
+}
+
+function readAtLeast(stream: NodeJS.ReadableStream, minBytes: number): Promise<Buffer | null> {
+    // Reads just enough of a stream to sniff the magic bytes; the rest stays
+    // untouched so normal segments can be piped through exactly like before.
+    return new Promise((resolve, reject) => {
+        const chunks: Buffer[] = [];
+        let size = 0;
+        const cleanup = () => {
+            stream.removeListener("data", onData);
+            stream.removeListener("end", onEnd);
+            stream.removeListener("error", onError);
+        };
+        const onData = (chunk: Buffer) => {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            size += chunk.length;
+            if (size >= minBytes) {
+                cleanup();
+                stream.pause();
+                resolve(Buffer.concat(chunks));
+            }
+        };
+        const onEnd = () => {
+            cleanup();
+            resolve(chunks.length ? Buffer.concat(chunks) : null);
+        };
+        const onError = (err: Error) => {
+            cleanup();
+            reject(err);
+        };
+        stream.on("data", onData);
+        stream.on("end", onEnd);
+        stream.on("error", onError);
+    });
+}
+
+async function bufferStream(stream: NodeJS.ReadableStream): Promise<Buffer> {
+    const chunks: Buffer[] = [];
+    for await (const chunk of stream as any) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks);
+}
+
+function sendTsSegment(res: http.ServerResponse, ts: Buffer, req?: any): void {
+    res.writeHead(200, {
+        "content-type": "video/mp2t",
+        "content-length": ts.length,
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "*",
+        "access-control-allow-headers": "*",
+        "cache-control": "public, max-age=86400",
+        "accept-ranges": "none",
+        "x-ts-proxy-version": PROXY_VERSION,
+    });
+    if (req?.method === "HEAD") {
+        res.end();
+        return;
+    }
+    res.end(ts);
+}
+
+/** Headers for non-FLYA pass-through: same header contract as the original proxyTs
+ *  (content-type forced to video/mp2t, CORS *), minus hop-by-hop headers, and
+ *  cache-control no-store so browsers never keep stale segment bytes (live playlists
+ *  reuse segment URLs with changing content).
+ *  `keepContentType` is used for images that are genuinely not the FLYA transport:
+ *  those must NOT be labelled video/mp2t, because handing raw image bytes to hls.js
+ *  labelled as a video segment is what produces the cryptic
+ *  "bufferAddCodecError: audio/mpeg;codecs=mp4a.40.2" in the player (hls.js falls
+ *  back to its MP3 demuxer on arbitrary bytes). */
+function passthroughHeaders(upstreamHeaders: any, keepContentType = false): Record<string, any> {
+    const out: Record<string, any> = {};
+    for (const [name, value] of Object.entries(upstreamHeaders ?? {})) {
+        const key = name.toLowerCase();
+        if (["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade"].includes(key)) {
+            continue;
+        }
+        out[key] = value;
+    }
+    if (!keepContentType) {
+        out["content-type"] = "video/mp2t";
+    }
+    out["access-control-allow-origin"] = "*";
+    out["access-control-allow-methods"] = "*";
+    out["access-control-allow-headers"] = "*";
+    out["cache-control"] = "no-store";
+    out["x-ts-proxy-version"] = PROXY_VERSION;
+    return out;
+}
+
+function sendPassthroughStream(res: http.ServerResponse, status: number, upstreamHeaders: any, head: Buffer | null, stream: NodeJS.ReadableStream, req?: any): void {
+    res.writeHead(status, passthroughHeaders(upstreamHeaders));
+    if (req?.method === "HEAD") {
+        (stream as any).destroy?.();
+        res.end();
+        return;
+    }
+    if (head && head.length) {
+        res.write(head);
+    }
+    stream.pipe(res);
+}
+
+function sendPassthroughBody(res: http.ServerResponse, status: number, upstreamHeaders: any, body: Buffer, req?: any, keepContentType = false): void {
+    res.writeHead(status, passthroughHeaders(upstreamHeaders, keepContentType));
+    if (req?.method === "HEAD") {
+        res.end();
+        return;
+    }
+    res.end(body);
+}
+
 /**
- * @description Proxies TS files. Sometimes TS files require headers to be sent with the request.
+ * @description Proxies TS files. Behaviour is unchanged for everything that is not a
+ *              FLYA WebP (TokPixelPlayback transport): upstream status/content-type is
+ *              relayed and bytes are streamed straight through. When the upstream turns
+ *              out to be a FLYA WebP, its alpha plane is decoded into MPEG-TS, cached
+ *              (FLYA_CACHE_MB, default 64) and served as video/mp2t.
  * @param headers JSON headers
  * @param req Client request object
  * @param res Server response object
  */
 export async function proxyTs(url: string, headers: any, req, res: http.ServerResponse) {
-    // I love how NodeJS HTTP request client only takes http URLs :D It's so fun!
-    // I'll probably refactor this later.
+    const cacheKey = `${url}\n${JSON.stringify(headers ?? {})}`;
 
-    let forceHTTPS = false;
-
-    if (url.startsWith("https://")) {
-        forceHTTPS = true;
+    const cached = flyiaCacheGet(cacheKey);
+    if (cached) {
+        return sendTsSegment(res, cached, req);
     }
 
-    const uri = new URL(url);
-
-    // Options
-    // It might be worth adding ...req.headers to the headers object, but once I did that
-    // the code broke and I receive errors such as "Cannot access direct IP" or whatever.
-    const options = {
-        hostname: uri.hostname,
-        port: uri.port,
-        path: uri.pathname + uri.search,
-        method: req.method,
-        headers: {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/80.0.3987.132 Safari/537.36",
-            ...headers,
-        },
-    };
-
-    // Proxy request and pipe to client
     try {
-        if (forceHTTPS) {
-            const proxy = https.request(options, (r) => {
-                r.headers["content-type"] = "video/mp2t";
-                r.headers["access-control-allow-origin"] = "*";
-                r.headers["access-control-allow-methods"] = "*";
-                r.headers["access-control-allow-headers"] = "*";
+        // Follow the 302 to the image CDN server-side; relay non-2xx like the old code did.
+        const response = await axios.get(url, {
+            headers: {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/80.0.3987.132 Safari/537.36",
+                ...headers,
+            },
+            responseType: "stream",
+            maxRedirects: 5,
+            validateStatus: () => true,
+            decompress: false,
+        });
 
-                res.writeHead(r.statusCode ?? 200, r.headers);
+        const status: number = response.status ?? 502;
+        const stream = response.data as NodeJS.ReadableStream;
+        stream.on?.("error", () => {
+            if (!res.writableEnded) {
+                res.end();
+            }
+        });
 
-                r.pipe(res, {
-                    end: true,
-                });
-            });
+        // Sniff the first bytes only. Everything that is not a pixel-transport image
+        // keeps streaming through with the original latency profile (no buffering,
+        // no caching).
+        const head = await readAtLeast(stream, 12);
 
-            proxy.on("error", (err) => {
-                console.error("ts-proxy upstream error:", err.message);
-                if (!res.headersSent) {
-                    res.writeHead(502);
-                    res.end("Bad gateway: " + err.message);
-                } else if (!res.writableEnded) {
-                    res.end();
+        if (head && (isWebp(head) || isBmp(head) || isPng(head))) {
+            // Pixel transport (FLYA WebP alpha / FLYX BMP / FLYX PNG): buffer the
+            // body, decode to MPEG-TS, cache. Concurrent requests share one decode.
+            let ownBody: Buffer | null = null;
+            let work = flyiaInflight.get(cacheKey);
+            if (!work) {
+                work = (async () => {
+                    ownBody = Buffer.concat([head ?? Buffer.alloc(0), await bufferStream(stream)]);
+                    return withDecodeSlot(() => decodeImageTransport(ownBody!));
+                })().finally(() => flyiaInflight.delete(cacheKey));
+                flyiaInflight.set(cacheKey, work);
+            } else {
+                (stream as any).destroy?.();
+            }
+            try {
+                const ts = await work;
+                flyiaCacheSet(cacheKey, ts);
+                return sendTsSegment(res, ts, req);
+            } catch (e: any) {
+                const msg = String(e?.message ?? "");
+                // A plain image (valid WebP/BMP/PNG but not carrying a transport
+                // marker: no FLYA alpha plane / no FLYX pixel header) is relayed
+                // as-is, with its real content-type so nothing downstream mistakes
+                // it for playable video.
+                const isNotTransportImage = msg.includes("FLYA alpha marker") || msg.includes("Cannot extract channel") || msg.includes("no FLYX media marker");
+                if (ownBody && isNotTransportImage) {
+                    return sendPassthroughBody(res, status, response.headers, ownBody, req, true);
                 }
-            });
-
-            req.pipe(proxy, {
-                end: true,
-            });
-        } else {
-            const proxy = http.request(options, (r) => {
-                r.headers["content-type"] = "video/mp2t";
-                r.headers["access-control-allow-origin"] = "*";
-                r.headers["access-control-allow-methods"] = "*";
-                r.headers["access-control-allow-headers"] = "*";
-
-                res.writeHead(r.statusCode ?? 200, r.headers);
-
-                r.pipe(res, {
-                    end: true,
-                });
-            });
-
-            proxy.on("error", (err) => {
-                console.error("ts-proxy upstream error:", err.message);
-                if (!res.headersSent) {
-                    res.writeHead(502);
-                    res.end("Bad gateway: " + err.message);
-                } else if (!res.writableEnded) {
-                    res.end();
-                }
-            });
-
-            req.pipe(proxy, {
-                end: true,
-            });
+                // Everything else (sharp missing/crashed, corrupt FLYA/FLYX, wrong
+                // BMP/PNG variant) is a server-side failure. NEVER relay the raw
+                // image here: served as video/mp2t it reaches hls.js as garbage
+                // bytes, whose MP3 probe false-positives on them and the player dies
+                // with the misleading "bufferAddCodecError: audio/mpeg;codecs=mp4a.40.2".
+                throw e;
+            }
         }
+
+        return sendPassthroughStream(res, status, response.headers, head, stream, req);
     } catch (e: any) {
-        res.writeHead(500);
-        res.end(e.message);
+        console.error("ts-proxy upstream error:", e?.message ?? e);
+        if (!res.headersSent) {
+            res.writeHead(502, { "access-control-allow-origin": "*" });
+            res.end("Bad gateway: " + (e?.message ?? "unknown error"));
+        } else if (!res.writableEnded) {
+            res.end();
+        }
         return null;
     }
 }
@@ -858,11 +1327,11 @@ function encodeTemplateUrl(templateUrl: string): string {
 
 function proxiedSegmentUrl(absoluteUrl: string, ctx: MpdRewriteContext, isTemplate = false): string {
     const encoded = isTemplate ? encodeTemplateUrl(absoluteUrl) : encodeURIComponent(absoluteUrl);
-    return `${ctx.proxyBase}/segment-proxy?url=${encoded}&headers=${encodeURIComponent(JSON.stringify(ctx.headers))}`;
+    return `${ctx.proxyBase}/segment-proxy?url=${encoded}&headers=${encodeURIComponent(JSON.stringify(ctx.headers))}${PROXY_VERSION_QS}`;
 }
 
 function proxiedMpdUrl(absoluteUrl: string, ctx: MpdRewriteContext): string {
-    return `${ctx.proxyBase}/mpd-proxy?url=${encodeURIComponent(absoluteUrl)}&headers=${encodeURIComponent(JSON.stringify(ctx.headers))}`;
+    return `${ctx.proxyBase}/mpd-proxy?url=${encodeURIComponent(absoluteUrl)}&headers=${encodeURIComponent(JSON.stringify(ctx.headers))}${PROXY_VERSION_QS}`;
 }
 
 function mpdTagOf(node: any): string | null {
