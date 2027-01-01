@@ -404,6 +404,27 @@
         .btn-ghost:hover { color: var(--accent-2); border-color: var(--accent); }
         .btn-ghost:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 
+        /* ---------- curl toggle ---------- */
+
+        .checkbox-row {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            margin: 12px 0 4px;
+            color: var(--text);
+            font-size: 13px;
+            cursor: pointer;
+            user-select: none;
+        }
+
+        .checkbox-row input[type="checkbox"] {
+            width: 16px;
+            height: 16px;
+            accent-color: var(--accent);
+            cursor: pointer;
+            flex: none;
+        }
+
         /* ---------- headers editor ---------- */
 
         textarea#headers { resize: vertical; min-height: 4.5rem; }
@@ -547,6 +568,11 @@
                 <input type="text" id="url" value="https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8" />
                 <p class="hint">The stream type is auto-detected when the URL ends in <code>.m3u8</code> or <code>.mpd</code>.</p>
 
+                <label class="checkbox-row" for="use-curl">
+                    <input type="checkbox" id="use-curl" onchange="refreshProxiedUrl()" />
+                    Fetch upstream with curl (bypasses Cloudflare / bot-blocked streams)
+                </label>
+
                 <button type="submit" class="btn-primary">Test stream</button>
 
                 <label class="field-label" for="proxied">Proxied URL &mdash; use this in your player / addon</label>
@@ -686,6 +712,27 @@
 
         function setFormat(format) {
             document.getElementById(format === "mpd" ? "format-mpd" : "format-m3u8").checked = true;
+        }
+
+        /** Builds the /m3u8-proxy or /mpd-proxy URL, appending &client=curl when the toggle is on. */
+        function buildProxiedUrl(url, headers, format) {
+            const route = format === "mpd" ? "mpd-proxy" : "m3u8-proxy";
+            const clientParam = document.getElementById("use-curl").checked ? "&client=curl" : "";
+            return `/${route}?url=${encodeURIComponent(url)}&headers=${encodeURIComponent(JSON.stringify(headers))}${clientParam}`;
+        }
+
+        /** Re-generates the proxied URL when the curl toggle changes (if one was already built). */
+        function refreshProxiedUrl() {
+            const proxiedInput = document.getElementById("proxied");
+            if (!proxiedInput.value) return; // nothing generated yet
+            const url = document.getElementById("url").value.trim();
+            let headers = {};
+            try {
+                headers = JSON.parse(document.getElementById("headers").value || "{}");
+            } catch (e) {
+                headers = {};
+            }
+            proxiedInput.value = location.origin + buildProxiedUrl(url, headers, selectedFormat());
         }
 
         function onFormatChange() {
@@ -1000,8 +1047,7 @@
                 setFormat("mpd");
             }
 
-            const route = format === "mpd" ? "mpd-proxy" : "m3u8-proxy";
-            const proxiedUrl = `/${route}?url=${encodeURIComponent(url)}&headers=${encodeURIComponent(JSON.stringify(headers))}`;
+            const proxiedUrl = buildProxiedUrl(url, headers, format);
             document.getElementById("proxied").value = location.origin + proxiedUrl;
 
             console.log("Using format " + format);
@@ -1169,6 +1215,6 @@
             }
         }
     </script>
-</body>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a73555aa39ba31c3',t:'MTc5ODg0NjQ2NQ=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a73555aa39ba31c3',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
 
 </html>
