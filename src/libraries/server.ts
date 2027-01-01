@@ -13,8 +13,12 @@ import http, { Server } from "node:http";
 import net from "node:net";
 import url from "node:url";
 import { getProxyForUrl } from "proxy-from-env";
-import { readFileSync } from "node:fs";
+import { readFileSync, mkdtempSync, rmdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { execFile } from "node:child_process";
+import { Readable } from "node:stream";
+import { promisify } from "node:util";
 import colors from "colors";
 import axios from "axios";
 import { XMLParser, XMLBuilder } from "fast-xml-parser";
@@ -305,7 +309,8 @@ function getHandler(options, proxy) {
                     return;
                 }
                 const url = uri.searchParams.get("url");
-                return proxyM3U8(url ?? "", headers, req, res);
+                const client = uri.searchParams.get("client");
+                return proxyM3U8(url ?? "", headers, client, req, res);
             } else if (uri.pathname === "/ts-proxy") {
                 let headers = {};
                 try {
@@ -316,7 +321,8 @@ function getHandler(options, proxy) {
                     return;
                 }
                 const url = uri.searchParams.get("url");
-                return proxyTs(url ?? "", headers, req, res);
+                const client = uri.searchParams.get("client");
+                return proxyTs(url ?? "", headers, client, req, res);
             } else if (uri.pathname === "/mpd-proxy") {
                 let headers = {};
                 try {
@@ -327,7 +333,8 @@ function getHandler(options, proxy) {
                     return;
                 }
                 const url = uri.searchParams.get("url");
-                return proxyMPD(url ?? "", headers, req, res);
+                const client = uri.searchParams.get("client");
+                return proxyMPD(url ?? "", headers, client, req, res);
             } else if (uri.pathname === "/segment-proxy") {
                 let headers = {};
                 try {
@@ -338,7 +345,8 @@ function getHandler(options, proxy) {
                     return;
                 }
                 const url = uri.searchParams.get("url");
-                return proxySegment(url ?? "", headers, req, res);
+                const client = uri.searchParams.get("client");
+                return proxySegment(url ?? "", headers, client, req, res);
             } else if (uri.pathname === "/version" || uri.pathname === "/version/") {
                 res.writeHead(200, {
                     "content-type": "application/json",
@@ -629,26 +637,124 @@ function createRateLimitChecker(CORSANYWHERE_RATELIMIT) {
 }
 
 /**
+ * Upstream fetch through the system `curl` binary (opt-in via the `client=curl`
+ * query param). Cloudflare-style bot detection fingerprints Node's TLS handshake
+ * (JA3) and blocks axios/Node even with a browser User-Agent, while curl's
+ * TLS fingerprint passes. Mirrors axios behaviour: follows redirects,
+ * decompresses text responses, and either throws on >=400 (relay=false, like
+ * proxyM3U8/proxyMPD) or returns the upstream status (relay=true, like
+ * proxyTs/proxySegment).
+ */
+const execFileAsync = promisify(execFile);
+
+const CURL_DEFAULT_UA =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+interface CurlFetchResult {
+    status: number;
+    headers: Record<string, string>;
+    body: Buffer;
+    finalUrl: string;
+}
+
+async function curlFetch(url: string, headers: Record<string, string> = {}, opts: { method?: string; encoding?: "compressed" | "identity"; timeoutSec?: number; relay?: boolean; maxBuffer?: number } = {}): Promise<CurlFetchResult> {
+    const method = opts.method ?? "GET";
+    const tmpDir = mkdtempSync(join(tmpdir(), "jef-proxy-curl-"));
+    const headerFile = join(tmpDir, "headers.txt");
+    try {
+        const args = [
+            "-sS", "-L", "--max-redirs", "5", "--max-time", String(opts.timeoutSec ?? 60),
+            "-D", headerFile, "-o", "-",
+            "-w", "\n__STATUS__%{http_code}\n__URL__%{url_effective}",
+        ];
+        if (method === "HEAD") {
+            args.push("-I");
+        } else {
+            args.push("-X", method);
+        }
+        if (opts.encoding === "identity") {
+            args.push("-H", "Accept-Encoding: identity");
+        } else {
+            args.push("--compressed");
+        }
+        const finalHeaders: Record<string, string> = { "User-Agent": CURL_DEFAULT_UA, ...headers };
+        for (const [k, v] of Object.entries(finalHeaders)) {
+            args.push("-H", `${k}: ${v}`);
+        }
+        args.push(url);
+        const result: any = await execFileAsync("curl", args, {
+            encoding: "buffer",
+            maxBuffer: opts.maxBuffer ?? 256 * 1024 * 1024,
+        });
+        const stdout: Buffer = result.stdout;
+        const marker = stdout.lastIndexOf(Buffer.from("\n__STATUS__"));
+        if (marker < 0) throw new Error("curl fetch failed: no status marker in output");
+        const body = stdout.subarray(0, marker);
+        const tail = stdout.subarray(marker).toString("latin1");
+        const status = parseInt(tail.slice("\n__STATUS__".length, "\n__STATUS__".length + 3), 10);
+        const urlMatch = tail.match(/__URL__(\S+)/);
+        const finalUrl = urlMatch?.[1] ?? url;
+        // -D dumps the headers of every response seen while following redirects;
+        // the final response's headers are the last block in the file.
+        const blocks = readFileSync(headerFile, "latin1").split("\r\n\r\n").filter((b) => b.trim() !== "");
+        const headerBlock = blocks.length ? blocks[blocks.length - 1] : "";
+        const responseHeaders: Record<string, string> = {};
+        for (const line of headerBlock.split(/\r\n/)) {
+            const idx = line.indexOf(":");
+            if (idx > 0) responseHeaders[line.slice(0, idx).trim().toLowerCase()] = line.slice(idx + 1).trim();
+        }
+        if (!opts.relay && status >= 400) {
+            throw new Error(`Request failed with status code ${status}`);
+        }
+        return { status, headers: responseHeaders, body, finalUrl };
+    } finally {
+        try {
+            unlinkSync(headerFile);
+        } catch {
+            // best effort cleanup
+        }
+        try {
+            rmdirSync(tmpDir);
+        } catch {
+            // best effort cleanup
+        }
+    }
+}
+
+/**
  * @description Proxies m3u8 files and replaces the content to point to the proxy.
  * @param headers JSON headers
+ * @param client optional "curl" to fetch the upstream via the curl binary
  * @param res Server response object
  */
-export async function proxyM3U8(url: string, headers: any, req, res: http.ServerResponse) {
+export async function proxyM3U8(url: string, headers: any, client: string | null, req, res: http.ServerResponse) {
     // Bake in the host the client actually used (127.0.0.1, localhost, LAN IP,
     // domain, ...) unless PUBLIC_URL explicitly overrides it.
     const proxy_base_url = getProxyBaseUrl(req);
-    const response = await axios(url, {
-        headers: headers,
-    }).catch((err) => {
-        res.writeHead(500);
-        res.end(err.message);
-        return null;
-    });
+    // Carry the client=curl choice into every rewritten URL so the whole chain
+    // (master -> quality playlists -> segments) uses the same upstream client.
+    const rewriteQS = (client ? `&client=${encodeURIComponent(client)}` : "") + PROXY_VERSION_QS;
+    let response: any;
+    if (client === "curl") {
+        response = await curlFetch(url, headers, { encoding: "compressed" }).catch((err) => {
+            res.writeHead(500);
+            res.end(err.message);
+            return null;
+        });
+    } else {
+        response = await axios(url, {
+            headers: headers,
+        }).catch((err) => {
+            res.writeHead(500);
+            res.end(err.message);
+            return null;
+        });
+    }
     if (!response) {
         return;
     }
 
-    const m3u8 = response.data;
+    const m3u8 = client === "curl" ? response.body.toString("utf8") : response.data;
     if (m3u8.includes("RESOLUTION=")) {
         // Deals with the master m3u8 and replaces all sub-m3u8 files (quality m3u8 files basically) to use the m3u8 proxy.
         // So if there is 360p, 480p, etc. Instead, the URL's of those m3u8 files will be replaced with the proxy URL.
@@ -659,21 +765,21 @@ export async function proxyM3U8(url: string, headers: any, req, res: http.Server
                 if (line.startsWith("#EXT-X-KEY:")) {
                     const newLine = line.replace(/URI="([^"]+)"/, (match, keyUri) => {
                         const absoluteKeyUrl = new URL(keyUri, url).href;
-                        const proxiedUrl = `${proxy_base_url}/ts-proxy?url=${encodeURIComponent(absoluteKeyUrl)}&headers=${encodeURIComponent(JSON.stringify(headers))}${PROXY_VERSION_QS}`;
+                        const proxiedUrl = `${proxy_base_url}/ts-proxy?url=${encodeURIComponent(absoluteKeyUrl)}&headers=${encodeURIComponent(JSON.stringify(headers))}${rewriteQS}`;
                         return `URI="${proxiedUrl}"`;
                     });
                     newLines.push(newLine);
                 } else if (line.startsWith("#EXT-X-MAP:")) {
                     const newLine = line.replace(/URI="([^"]+)"/, (match, mapUri) => {
                         const absoluteMapUrl = new URL(mapUri, url).href;
-                        const proxiedUrl = `${proxy_base_url}/ts-proxy?url=${encodeURIComponent(absoluteMapUrl)}&headers=${encodeURIComponent(JSON.stringify(headers))}${PROXY_VERSION_QS}`;
+                        const proxiedUrl = `${proxy_base_url}/ts-proxy?url=${encodeURIComponent(absoluteMapUrl)}&headers=${encodeURIComponent(JSON.stringify(headers))}${rewriteQS}`;
                         return `URI="${proxiedUrl}"`;
                     });
                     newLines.push(newLine);
                 } else if (line.startsWith("#EXT-X-MEDIA:") && line.includes('URI="')) {
                     const newLine = line.replace(/URI="([^"]+)"/, (match, relativeUri) => {
                         const absoluteUri = new URL(relativeUri, url).href;
-                        return `URI="${proxy_base_url}/m3u8-proxy?url=${encodeURIComponent(absoluteUri)}&headers=${encodeURIComponent(JSON.stringify(headers))}${PROXY_VERSION_QS}"`;
+                        return `URI="${proxy_base_url}/m3u8-proxy?url=${encodeURIComponent(absoluteUri)}&headers=${encodeURIComponent(JSON.stringify(headers))}${rewriteQS}"`;
                     });
                     newLines.push(newLine);
                 } else {
@@ -681,7 +787,7 @@ export async function proxyM3U8(url: string, headers: any, req, res: http.Server
                 }
             } else {
                 const uri = new URL(line, url);
-                newLines.push(`${proxy_base_url + "/m3u8-proxy?url=" + encodeURIComponent(uri.href) + "&headers=" + encodeURIComponent(JSON.stringify(headers)) + PROXY_VERSION_QS}`);
+                newLines.push(`${proxy_base_url + "/m3u8-proxy?url=" + encodeURIComponent(uri.href) + "&headers=" + encodeURIComponent(JSON.stringify(headers)) + rewriteQS}`);
             }
         }
 
@@ -706,14 +812,14 @@ export async function proxyM3U8(url: string, headers: any, req, res: http.Server
                 if (line.startsWith("#EXT-X-KEY:")) {
                     const newLine = line.replace(/URI="([^"]+)"/, (match, keyUri) => {
                         const absoluteKeyUrl = new URL(keyUri, url).href;
-                        const proxiedUrl = `${proxy_base_url}/ts-proxy?url=${encodeURIComponent(absoluteKeyUrl)}&headers=${encodeURIComponent(JSON.stringify(headers))}${PROXY_VERSION_QS}`;
+                        const proxiedUrl = `${proxy_base_url}/ts-proxy?url=${encodeURIComponent(absoluteKeyUrl)}&headers=${encodeURIComponent(JSON.stringify(headers))}${rewriteQS}`;
                         return `URI="${proxiedUrl}"`;
                     });
                     newLines.push(newLine);
                 } else if (line.startsWith("#EXT-X-MAP:")) {
                     const newLine = line.replace(/URI="([^"]+)"/, (match, mapUri) => {
                         const absoluteMapUrl = new URL(mapUri, url).href;
-                        const proxiedUrl = `${proxy_base_url}/ts-proxy?url=${encodeURIComponent(absoluteMapUrl)}&headers=${encodeURIComponent(JSON.stringify(headers))}${PROXY_VERSION_QS}`;
+                        const proxiedUrl = `${proxy_base_url}/ts-proxy?url=${encodeURIComponent(absoluteMapUrl)}&headers=${encodeURIComponent(JSON.stringify(headers))}${rewriteQS}`;
                         return `URI="${proxiedUrl}"`;
                     });
                     newLines.push(newLine);
@@ -722,7 +828,7 @@ export async function proxyM3U8(url: string, headers: any, req, res: http.Server
                 }
             } else {
                 const uri = new URL(line, url);
-                newLines.push(`${proxy_base_url}${"/ts-proxy?url=" + encodeURIComponent(uri.href) + "&headers=" + encodeURIComponent(JSON.stringify(headers)) + PROXY_VERSION_QS}`);
+                newLines.push(`${proxy_base_url}${"/ts-proxy?url=" + encodeURIComponent(uri.href) + "&headers=" + encodeURIComponent(JSON.stringify(headers)) + rewriteQS}`);
             }
         }
 
@@ -1287,7 +1393,7 @@ function decryptP1Url(url: string, headers: any): string {
  * @param req Client request object
  * @param res Server response object
  */
-export async function proxyTs(url: string, headers: any, req, res: http.ServerResponse) {
+export async function proxyTs(url: string, headers: any, client: string | null, req, res: http.ServerResponse) {
     // p1 segments carry the real upstream URL as an AES-256-GCM token. Decrypt it
     // (no-op for any URL that is not /content/p1.<token>); a failure here is a
     // client/key problem, not an upstream one, so it is answered immediately.
@@ -1313,19 +1419,27 @@ export async function proxyTs(url: string, headers: any, req, res: http.ServerRe
 
     try {
         // Follow the 302 to the image CDN server-side; relay non-2xx like the old code did.
-        const response = await axios.get(url, {
-            headers: {
+        let response: any;
+        if (client === "curl") {
+            response = await curlFetch(url, {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/80.0.3987.132 Safari/537.36",
                 ...headers,
-            },
-            responseType: "stream",
-            maxRedirects: 5,
-            validateStatus: () => true,
-            decompress: false,
-        });
+            }, { encoding: "identity", relay: true, maxBuffer: 256 * 1024 * 1024 });
+        } else {
+            response = await axios.get(url, {
+                headers: {
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/80.0.3987.132 Safari/537.36",
+                    ...headers,
+                },
+                responseType: "stream",
+                maxRedirects: 5,
+                validateStatus: () => true,
+                decompress: false,
+            });
+        }
 
         const status: number = response.status ?? 502;
-        const stream = response.data as NodeJS.ReadableStream;
+        const stream: NodeJS.ReadableStream = client === "curl" ? Readable.from(response.body) : (response.data as NodeJS.ReadableStream);
         stream.on?.("error", () => {
             if (!res.writableEnded) {
                 res.end();
@@ -1422,7 +1536,7 @@ const MPD_STRUCTURAL_ELEMENTS = ["MPD", "Period", "AdaptationSet", "Representati
 
 /** Everything the URL rewriters need to generate proxy URLs: origin headers + the base
  *  URL of this proxy as the client sees it (so manifests work from any host). */
-type MpdRewriteContext = { headers: any; proxyBase: string };
+type MpdRewriteContext = { headers: any; proxyBase: string; client: string | null };
 
 /**
  * DASH URL-template tokens: $RepresentationID$, $Number$, $Time$, $Bandwidth$,
@@ -1448,11 +1562,11 @@ function encodeTemplateUrl(templateUrl: string): string {
 
 function proxiedSegmentUrl(absoluteUrl: string, ctx: MpdRewriteContext, isTemplate = false): string {
     const encoded = isTemplate ? encodeTemplateUrl(absoluteUrl) : encodeURIComponent(absoluteUrl);
-    return `${ctx.proxyBase}/segment-proxy?url=${encoded}&headers=${encodeURIComponent(JSON.stringify(ctx.headers))}${PROXY_VERSION_QS}`;
+    return `${ctx.proxyBase}/segment-proxy?url=${encoded}&headers=${encodeURIComponent(JSON.stringify(ctx.headers))}${ctx.client ? `&client=${encodeURIComponent(ctx.client)}` : ""}${PROXY_VERSION_QS}`;
 }
 
 function proxiedMpdUrl(absoluteUrl: string, ctx: MpdRewriteContext): string {
-    return `${ctx.proxyBase}/mpd-proxy?url=${encodeURIComponent(absoluteUrl)}&headers=${encodeURIComponent(JSON.stringify(ctx.headers))}${PROXY_VERSION_QS}`;
+    return `${ctx.proxyBase}/mpd-proxy?url=${encodeURIComponent(absoluteUrl)}&headers=${encodeURIComponent(JSON.stringify(ctx.headers))}${ctx.client ? `&client=${encodeURIComponent(ctx.client)}` : ""}${PROXY_VERSION_QS}`;
 }
 
 function mpdTagOf(node: any): string | null {
@@ -1647,29 +1761,41 @@ function processMpdChildren(children: any[], parentBase: string, ownerBase: stri
  * @param headers JSON headers
  * @param res Server response object
  */
-export async function proxyMPD(url: string, headers: any, req, res: http.ServerResponse) {
-    const ctx: MpdRewriteContext = { headers: headers, proxyBase: getProxyBaseUrl(req) };
-    const response = await axios
-        .get(url, {
-            headers: headers,
-            responseType: "text",
-            transformResponse: [(data: any) => data],
-        })
-        .catch((err) => {
-            const message = err?.response ? `Upstream responded with status ${err.response.status}` : err?.message ?? "Failed to fetch MPD";
+export async function proxyMPD(url: string, headers: any, client: string | null, req, res: http.ServerResponse) {
+    const ctx: MpdRewriteContext = { headers: headers, proxyBase: getProxyBaseUrl(req), client: client };
+    let response: any;
+    if (client === "curl") {
+        response = await curlFetch(url, headers, { encoding: "compressed" }).catch((err) => {
+            const message = err?.message ?? "Failed to fetch MPD";
             if (!res.headersSent) {
                 res.writeHead(502);
             }
             res.end(message);
             return null;
         });
+    } else {
+        response = await axios
+            .get(url, {
+                headers: headers,
+                responseType: "text",
+                transformResponse: [(data: any) => data],
+            })
+            .catch((err) => {
+                const message = err?.response ? `Upstream responded with status ${err.response.status}` : err?.message ?? "Failed to fetch MPD";
+                if (!res.headersSent) {
+                    res.writeHead(502);
+                }
+                res.end(message);
+                return null;
+            });
+    }
     if (!response) {
         return;
     }
 
     // Use the final URL after redirects as the base for resolving relative URLs.
-    const finalUrl: string = response.request?.res?.responseUrl || url;
-    const mpd: string = response.data;
+    const finalUrl: string = client === "curl" ? response.finalUrl || url : response.request?.res?.responseUrl || url;
+    const mpd: string = client === "curl" ? response.body.toString("utf8") : response.data;
 
     let doc: any;
     try {
@@ -1710,7 +1836,7 @@ export async function proxyMPD(url: string, headers: any, req, res: http.ServerR
  * @param req Client request object
  * @param res Server response object
  */
-export async function proxySegment(url: string, headers: any, req, res: http.ServerResponse) {
+export async function proxySegment(url: string, headers: any, client: string | null, req, res: http.ServerResponse) {
     const forceHTTPS = url.startsWith("https://");
     const uri = new URL(url);
 
@@ -1721,6 +1847,40 @@ export async function proxySegment(url: string, headers: any, req, res: http.Ser
     // DASH makes heavy use of byte ranges (SegmentBase indexRange, mediaRange, ...).
     if (req.headers.range) {
         requestHeaders["Range"] = req.headers.range as string;
+    }
+
+    if (client === "curl") {
+        try {
+            const result = await curlFetch(url, requestHeaders, {
+                method: req.method ?? "GET",
+                encoding: "identity",
+                relay: true,
+                timeoutSec: 120,
+                maxBuffer: 256 * 1024 * 1024,
+            });
+            const outHeaders: Record<string, string> = { ...result.headers };
+            if (!outHeaders["content-type"]) {
+                outHeaders["content-type"] = "application/octet-stream";
+            }
+            outHeaders["access-control-allow-origin"] = "*";
+            outHeaders["access-control-allow-methods"] = "*";
+            outHeaders["access-control-allow-headers"] = "*";
+            res.writeHead(result.status ?? 200, outHeaders);
+            if (req.method === "HEAD") {
+                res.end();
+            } else {
+                res.end(result.body);
+            }
+        } catch (e: any) {
+            console.error("segment-proxy upstream error:", e?.message ?? e);
+            if (!res.headersSent) {
+                res.writeHead(502);
+                res.end("Bad gateway: " + (e?.message ?? e));
+            } else if (!res.writableEnded) {
+                res.end();
+            }
+        }
+        return;
     }
 
     const options = {
