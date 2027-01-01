@@ -480,7 +480,7 @@ const web_server_url = process.env.PUBLIC_URL || `http://${host}:${port}`;
  *  produces exactly the "bufferAddCodecError: audio/mpeg;codecs=mp4a.40.2" error.
  *  Changing the URL defeats every stale cache entry at once — bump this constant
  *  whenever decoding behaviour changes. */
-const PROXY_VERSION = "8";
+const PROXY_VERSION = "9";
 
 /** Cache-busting query suffix appended to every rewritten proxy URL. */
 const PROXY_VERSION_QS = `&v=${PROXY_VERSION}`;
@@ -542,7 +542,7 @@ export default function server() {
         },
     }).listen(port, Number(host), function () {
         console.log(colors.green("Server running on ") + colors.blue(`${web_server_url}`));
-        console.log(colors.green("Segment decoder build: ") + colors.blue(`v${PROXY_VERSION} (FLYA WebP + FLYX BMP/PNG)`));
+        console.log(colors.green("Segment decoder build: ") + colors.blue(`v${PROXY_VERSION} (FLYA WebP + FLYX BMP/PNG + p1 tokens)`));
         // FLYA (TokPixelPlayback) segments can only be decoded when sharp loads.
         // Say so loudly at boot: a broken sharp install silently breaks playback
         // for FLYA streams ("bufferAddCodecError audio/mpeg;codecs=mp4a.40.2" in the player).
@@ -830,17 +830,7 @@ function isBmp(buffer: Buffer): boolean {
 }
 
 function isPng(buffer: Buffer): boolean {
-    return (
-        buffer.length >= 8 &&
-        buffer[0] === 0x89 &&
-        buffer[1] === 0x50 &&
-        buffer[2] === 0x4e &&
-        buffer[3] === 0x47 &&
-        buffer[4] === 0x0d &&
-        buffer[5] === 0x0a &&
-        buffer[6] === 0x1a &&
-        buffer[7] === 0x0a
-    );
+    return buffer.length >= 8 && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47 && buffer[4] === 0x0d && buffer[5] === 0x0a && buffer[6] === 0x1a && buffer[7] === 0x0a;
 }
 
 /* ------------------------------------------------------------------------- *
@@ -1172,17 +1162,148 @@ function sendPassthroughBody(res: http.ServerResponse, status: number, upstreamH
     res.end(body);
 }
 
+/* ------------------------------------------------------------------------- *
+ * p1 segment-token decryption (TokPixelPlayback scheme, "pixel playlist key")
+ *
+ * In this scheme the media playlist no longer lists the real segment URLs
+ * directly: every segment line is an opaque token
+ *
+ *     https://<host>/content/p1.<base64url(12-byte IV ‖ ciphertext ‖ 16-byte GCM tag)>
+ *
+ * The AES-256-GCM key is NOT stored in the playlist. The player obtains it from
+ * the playlist fetch and replays it to segment fetches in the Accept header:
+ *
+ *     Accept: ..., pixel=<base64url(32-byte key)>
+ *
+ * so the proxy's segment request arrives with the same headers object that the
+ * playlist rewrite captured (the client's `headers` JSON param), i.e. the
+ * "accept" entry carries `pixel=…` when the player sends one.
+ *
+ * Decrypting a p1 token with that key yields the real segment URL (an absolute
+ * https URL pointing at the image CDN, e.g. p19-ad-site-sign-sg.tiktokcdn.com)
+ * — which is then fetched, sniffed, and decoded exactly like a normal segment
+ * (FLYX BMP / FLYX PNG / FLYA WebP transport) by the rest of proxyTs.
+ *
+ * Design constraints:
+ *  - Only URLs whose path is /content/p1.<token> are touched. Everything else is
+ *    returned UNCHANGED, so non-xpass streams and every other proxy route keep
+ *    behaving exactly as before (no behaviour change, no extra requests).
+ *  - p2.* (the other observed name) is a pass-through URL and is NOT decrypted.
+ *  - No key / bad key → the error is caught in proxyTs, logged as
+ *    "p1 segment decrypt error", and a 502 is returned — never a fetch of a URL
+ *    that could not be understood.
+ *  - The decrypted URL is sanity-checked (must be an absolute https URL) before
+ *    it is used, so a malformed token can never make the proxy fetch something
+ *    unexpected.
+ * ------------------------------------------------------------------------- */
+
+/** Decodes base64url (no padding needed; standard base64 chars are tolerated too). */
+function base64UrlToBuffer(value: string): Buffer {
+    const b64 = value.replace(/-/g, "+").replace(/_/g, "/");
+    return Buffer.from(b64 + "=".repeat((4 - (b64.length % 4)) % 4), "base64");
+}
+
+/**
+ * Extracts the 32-byte AES key from the `pixel=` parameter of the Accept header.
+ * `headers` is the JSON headers object captured from the client request (keys
+ * are matched case-insensitively because JSON objects have no case folding).
+ */
+function pixelKeyFromHeaders(headers: any): Buffer {
+    const acceptKey = Object.keys(headers ?? {}).find((k) => k.toLowerCase() === "accept");
+    const accept = acceptKey ? String(headers[acceptKey] ?? "") : "";
+    const match = accept.match(/pixel=([A-Za-z0-9_-]+)/);
+    if (!match) {
+        throw new Error("Missing pixel playlist key");
+    }
+    const key = base64UrlToBuffer(match[1]);
+    if (key.length !== 32) {
+        throw new Error("Invalid pixel key length");
+    }
+    return key;
+}
+
+/**
+ * If `url` is a p1 segment token (/content/p1.<token>), decrypts it with the
+ * pixel key from `headers` and returns the real upstream URL. Any other URL is
+ * returned exactly as received (this function is the only place the p1 scheme
+ * is recognised).
+ *
+ * Token layout: base64url( IV(12) ‖ ciphertext(n) ‖ GCM tag(16) )  — AES-256-GCM.
+ */
+function decryptP1Url(url: string, headers: any): string {
+    let parsed: URL;
+    try {
+        parsed = new URL(url);
+    } catch {
+        return url; // not a URL we understand: leave the upstream code to deal with it
+    }
+
+    const match = parsed.pathname.match(/^\/content\/p1\.([A-Za-z0-9_-]+)$/);
+    if (!match) {
+        return url; // not a p1 token (p2.*, normal segments, keys, maps, ...)
+    }
+
+    // A real token is ciphertext of a full CDN URL, so it is far longer than
+    // IV+tag (28 bytes). Anything shorter cannot be a token — most likely some
+    // unrelated site that happens to have a /content/p1.<x> path — so leave the
+    // URL untouched rather than failing the request with "decrypt error".
+    const raw = base64UrlToBuffer(match[1]);
+    if (raw.length <= 12 + 16) {
+        return url;
+    }
+
+    const decipher = crypto.createDecipheriv("aes-256-gcm", pixelKeyFromHeaders(headers), raw.subarray(0, 12));
+    decipher.setAuthTag(raw.subarray(raw.length - 16));
+    const plain = Buffer.concat([decipher.update(raw.subarray(12, raw.length - 16)), decipher.final()]);
+    const text = plain.toString("utf8");
+
+    let real: URL;
+    try {
+        real = new URL(text, parsed);
+    } catch {
+        throw new Error("Invalid p1 segment URL");
+    }
+    if (real.protocol !== "https:" || real.username || real.password) {
+        throw new Error("Invalid p1 segment URL");
+    }
+    return real.href;
+}
+
 /**
  * @description Proxies TS files. Behaviour is unchanged for everything that is not a
- *              FLYA WebP (TokPixelPlayback transport): upstream status/content-type is
- *              relayed and bytes are streamed straight through. When the upstream turns
- *              out to be a FLYA WebP, its alpha plane is decoded into MPEG-TS, cached
- *              (FLYA_CACHE_MB, default 64) and served as video/mp2t.
+ *              FLYA WebP / FLYX BMP/PNG (TokPixelPlayback transport): upstream
+ *              status/content-type is relayed and bytes are streamed straight through.
+ *              When the upstream turns out to be a FLYA WebP / FLYX BMP/PNG segment its
+ *              payload is decoded into MPEG-TS, cached (FLYA_CACHE_MB, default 64) and
+ *              served as video/mp2t.
+ *
+ *              p1 segments: a `url` whose path is /content/p1.<token> is an encrypted
+ *              segment reference (see decryptP1Url above). It is decrypted first, with
+ *              the pixel key from the `accept` header, and the real upstream URL is
+ *              fetched instead. Any other URL skips this step and behaves exactly as it
+ *              always did. If decryption fails (missing/wrong key, corrupt token) the
+ *              request is answered with 502 and logged as "p1 segment decrypt error".
  * @param headers JSON headers
  * @param req Client request object
  * @param res Server response object
  */
 export async function proxyTs(url: string, headers: any, req, res: http.ServerResponse) {
+    // p1 segments carry the real upstream URL as an AES-256-GCM token. Decrypt it
+    // (no-op for any URL that is not /content/p1.<token>); a failure here is a
+    // client/key problem, not an upstream one, so it is answered immediately.
+    try {
+        url = decryptP1Url(url, headers);
+    } catch (e: any) {
+        console.error("p1 segment decrypt error:", e?.message ?? e);
+        if (!res.headersSent) {
+            res.writeHead(502, { "access-control-allow-origin": "*" });
+            res.end("Bad gateway: " + (e?.message ?? "p1 decrypt failed"));
+        } else if (!res.writableEnded) {
+            res.end();
+        }
+        return null;
+    }
+
     const cacheKey = `${url}\n${JSON.stringify(headers ?? {})}`;
 
     const cached = flyiaCacheGet(cacheKey);
